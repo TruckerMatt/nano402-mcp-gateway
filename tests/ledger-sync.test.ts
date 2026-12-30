@@ -123,11 +123,15 @@ describe("gateway payments", () => {
     expect(new Set(bodies.map((b) => b.balanceRaw))).toEqual(new Set([intent.amountRaw]));
   });
 
-  it("refuses an invoice of another gateway with the same secret and address", async () => {
+  it.each([
+    [{ publicUrl: "https://a.example" }, { publicUrl: "https://b.example" }],
+    [{ audience: "a" }, { audience: "b" }],
+    [{}, { audience: "b" }],
+  ])("refuses an invoice of another gateway with the same secret (%j, %j)", async (forA, forB) => {
     const nano = new FakeNano();
     nano.open(AGENT_SEED, 10n ** 30n);
-    const a = await gateway(nano, { publicUrl: "https://a.example" });
-    const b = await gateway(nano, { publicUrl: "https://b.example" });
+    const a = await gateway(nano, forA);
+    const b = await gateway(nano, forB);
     const call = { jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "work" } };
     const invoice = await post(a.mcpUrl, call);
     const pr = decodePaymentRequired(invoice.headers.get("PAYMENT-REQUIRED")!);

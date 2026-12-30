@@ -1,4 +1,4 @@
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import http from "node:http";
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import type { AddressInfo } from "node:net";
@@ -420,20 +420,39 @@ describe("G10: ledger files", () => {
     expect(existsSync(`${file}.lock`)).toBe(false);
   });
 
-  it.each(files)("lets only one process use a $name", ({ open }) => {
+  it.each(files)("lets only one process use a $name", async ({ open }) => {
     const file = join(tempDir(), "ledger.json");
     const lock = `${file}.lock`;
     const mine = open(file);
-    const { host } = JSON.parse(readFileSync(lock, "utf8")) as { host: string };
+    const owner = JSON.parse(readFileSync(lock, "utf8")) as Record<string, unknown>;
     mine.close();
     expect(existsSync(lock)).toBe(false);
 
-    // The parent of the test process is another process that is certainly still running.
-    writeFileSync(lock, JSON.stringify({ pid: process.ppid, host, id: "other" }));
+    // Another process that really runs and holds the file.
+    const lockModule = join(dirname(file), "lock.cjs");
+    buildSync({
+      entryPoints: [join(ROOT, "src/file-lock.ts")],
+      bundle: true,
+      platform: "node",
+      format: "cjs",
+      outfile: lockModule,
+    });
+    const other = spawn(process.execPath, [
+      "-e",
+      `require(${JSON.stringify(lockModule)}).lockLedgerFile(${JSON.stringify(file)}, { beatMs: 50 });
+       console.log("locked"); setInterval(() => {}, 1000);`,
+    ]);
+    const exited = new Promise((resolve) => other.once("exit", resolve));
+    cleanups.push(() => (other.kill(), exited));
+    await new Promise((resolve) => other.stdout.once("data", resolve));
     expect(() => open(file)).toThrow(/in use/);
+    other.kill();
+    await exited;
 
+    // It left the lock behind, or a dead process with our name did.
+    open(file).close();
     const dead = spawnSync(process.execPath, ["-e", ""]).pid;
-    writeFileSync(lock, JSON.stringify({ pid: dead, host, id: "other" }));
+    writeFileSync(lock, JSON.stringify({ ...owner, pid: dead, id: "other" }));
     open(file).close();
   });
 
@@ -554,6 +573,8 @@ describe("G11 and G12: limits and configuration", () => {
     const cli = (...args: string[]) =>
       spawnSync(process.execPath, [cliFile, ...args], { encoding: "utf8" });
     expect(cli("proxy", "--invoice-mode", "wallet").stderr).toMatch(/was removed/);
+    expect(cli("proxy", "--tool-timeout", "0").stderr).toMatch(/--tool-timeout must be/);
+    expect(cli("wallet", "--request-timeout", "0").stderr).toMatch(/--request-timeout must be/);
 
     const release = ["release-payment", "--ledger-file", ledgerFile, "--hash", txHash];
     const refused = cli(...release);

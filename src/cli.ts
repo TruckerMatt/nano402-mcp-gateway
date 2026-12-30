@@ -20,8 +20,9 @@ USAGE:
   nano402-mcp proxy [options]    Wrap any stdio or HTTP MCP server behind feeless XNO payments
   nano402-mcp wallet [options]   Run a policy-capped Nano spending wallet MCP server over stdio
 
-  nano402-mcp release-payment --ledger-file <path> --hash <hash> --force
-                                 Stop counting a signed but unproven wallet payment (dangerous)
+  nano402-mcp release-payment --ledger-file <path> --hash <hash> --force [--unconfirmed]
+                                 Stop counting a signed but unproven wallet payment (dangerous).
+                                 --unconfirmed: also one that a single node reported as made
 
 PROXY OPTIONS:
   --upstream-cmd <bin>       Upstream stdio MCP binary (spawned with shell: false)
@@ -44,6 +45,10 @@ PROXY OPTIONS:
   --session-secret <hex>     Or set NANO402_SESSION_SECRET env var
   --ledger-file <path>       Persist sessions & claimed blocks across restarts
   --cors <origin>            Explicit Access-Control-Allow-Origin
+  --audience <name>          Fixed name of this gateway (default: the public URL). Invoices are
+                             only accepted by the gateway that issued them
+  --tool-timeout <s>         Longest run time of a tool call (default: 30). Wallets must wait
+                             longer than this, see --request-timeout
 
 WALLET OPTIONS (reads NANO_AGENT_SEED from env — NEVER passed on CLI!):
   --rpc-url <urls>           Comma-separated Nano RPC URL(s)
@@ -56,6 +61,8 @@ WALLET OPTIONS (reads NANO_AGENT_SEED from env — NEVER passed on CLI!):
   --dev-pow                  Fallback to lightweight local dev PoW (for nano-devnet)
   --dry-run                  Simulate payments without broadcasting blocks
   --ledger-file <path>       Persist rolling 24h spend log across restarts
+  --request-timeout <s>      Longest wait for one HTTP response (default: 90). Keep it well above
+                             the --tool-timeout of the gateways you call
 `);
 }
 
@@ -78,6 +85,12 @@ function parseCount(key: string, val: string): number {
   return Number(val);
 }
 
+function parseSeconds(key: string, val: string): number {
+  const seconds = parseCount(key, val);
+  if (seconds < 1 || seconds > 86_400) throw new Error(`${key} must be 1 to 86400 seconds`);
+  return seconds * 1000;
+}
+
 async function runProxy(argv: string[]): Promise<void> {
   let upstreamCmd: string | undefined;
   const upstreamArgs: string[] = [];
@@ -92,6 +105,7 @@ async function runProxy(argv: string[]): Promise<void> {
   let port = 4020;
   let host = "127.0.0.1";
   let publicUrl: string | undefined;
+  let audience: string | undefined;
   let sessionSecret = process.env.NANO402_SESSION_SECRET;
   delete process.env.NANO402_SESSION_SECRET;
   let ledgerFile: string | undefined;
@@ -99,6 +113,7 @@ async function runProxy(argv: string[]): Promise<void> {
   let minAgreement: number | undefined;
   let rateLimitPerMinute: number | undefined;
   let trustProxy = false;
+  let timeoutMs: number | undefined;
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -148,6 +163,9 @@ async function runProxy(argv: string[]): Promise<void> {
       case "--rate-limit":
         rateLimitPerMinute = parseCount(key, val);
         break;
+      case "--tool-timeout":
+        timeoutMs = parseSeconds(key, val);
+        break;
       case "--ws-url":
         wsUrl = val;
         break;
@@ -170,6 +188,9 @@ async function runProxy(argv: string[]): Promise<void> {
         break;
       case "--public-url":
         publicUrl = val;
+        break;
+      case "--audience":
+        audience = val;
         break;
       case "--session-secret":
         console.error(
@@ -208,8 +229,8 @@ async function runProxy(argv: string[]): Promise<void> {
   if (isPlaceholderSecret(sessionSecret)) throw new Error(PLACEHOLDER_SECRET_ERROR);
 
   const upstream = upstreamCmd
-    ? new StdioMcpUpstream({ command: upstreamCmd, args: upstreamArgs })
-    : new HttpMcpUpstream({ url: upstreamUrl! });
+    ? new StdioMcpUpstream({ command: upstreamCmd, args: upstreamArgs, timeoutMs })
+    : new HttpMcpUpstream({ url: upstreamUrl!, timeoutMs });
 
   if (!ledgerFile) {
     console.error("[nano402-mcp] Warning: running without --ledger-file; sessions and replay markers reset on restart.");
@@ -229,6 +250,7 @@ async function runProxy(argv: string[]): Promise<void> {
     host,
     port,
     publicUrl,
+    audience,
     corsOrigin,
     minAgreement,
     rateLimitPerMinute,
@@ -263,6 +285,7 @@ function runWallet(argv: string[]): void {
   let devPow = false;
   let dryRun = false;
   let ledgerFile: string | undefined;
+  let timeoutMs: number | undefined;
 
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -287,6 +310,9 @@ function runWallet(argv: string[]): void {
     switch (key) {
       case "--rpc-url":
         rpcUrl = val;
+        break;
+      case "--request-timeout":
+        timeoutMs = parseSeconds(key, val);
         break;
       case "--work-url":
         workUrl = val;
@@ -340,7 +366,7 @@ function runWallet(argv: string[]): void {
     console.error("[nano402-mcp] Warning: running wallet without --ledger-file; daily spend caps reset on restart.");
   }
 
-  const server = new AgentWalletMcpServer({ signer, policy });
+  const server = new AgentWalletMcpServer({ signer, policy, timeoutMs });
   console.error(
     `[nano402-mcp] Agent wallet ready on stdio: ${signer.address} (cap: ${maxPerCallXno}/call, ${maxPerDayXno}/day, dryRun=${dryRun})`
   );
@@ -352,7 +378,12 @@ function runReleasePayment(argv: string[]): void {
   let ledgerFile: string | undefined;
   let hash: string | undefined;
   let force = false;
+  let unconfirmed = false;
   for (let i = 0; i < argv.length; i++) {
+    if (argv[i] === "--unconfirmed") {
+      unconfirmed = true;
+      continue;
+    }
     if (argv[i] === "--force") {
       force = true;
       continue;
@@ -371,7 +402,7 @@ function runReleasePayment(argv: string[]): void {
   if (!force) throw new Error("Nothing was changed. Add --force to release the payment anyway.");
   const policy = new AgentSpendPolicy({ ledgerFile });
   try {
-    const released = policy.forceReleasePayment(hash, { force: true });
+    const released = policy.forceReleasePayment(hash, { force: true, unconfirmed });
     console.error(
       `[nano402-mcp] Released ${released.txHash}: ${rawToXno(released.amountRaw)} XNO to ${released.to} no longer counts.`
     );

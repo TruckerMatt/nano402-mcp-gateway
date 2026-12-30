@@ -279,7 +279,7 @@ export async function createMcpPaywallServer(
     publicBaseUrl = `${parsedPub.origin}${parsedPub.pathname}`.replace(/(?:\/mcp)?\/*$/, "");
   }
   /** Invoices are only good for the gateway that issued them, even if two share a secret. */
-  const audience = publicBaseUrl?.toLowerCase();
+  const audience = options.audience || publicBaseUrl?.toLowerCase();
   const publicHost = publicBaseUrl ? new URL(publicBaseUrl) : null;
   const boundToLoopback = isLoopbackHost(host);
 

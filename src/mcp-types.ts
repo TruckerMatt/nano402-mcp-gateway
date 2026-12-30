@@ -66,6 +66,11 @@ export interface McpPaywallOptions {
    * and accepted in the Host header. Required behind a reverse proxy.
    */
   publicUrl?: string;
+  /**
+   * Fixed name of this gateway. Invoices are accepted only by the gateway that issued them, so
+   * gateways that share a secret need different names. Defaults to publicUrl.
+   */
+  audience?: string;
   corsOrigin?: string;
   /** RPC nodes that must confirm a payment. Defaults to 2 when several URLs are set. */
   minAgreement?: number;
