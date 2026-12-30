@@ -3,6 +3,13 @@ import type { JsonRpcRequest, JsonRpcResponse, McpUpstream } from "./mcp-types";
 
 const MAX_MESSAGE_BYTES = 4 * 1024 * 1024; // 4 MB
 
+export class UpstreamTimeoutError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "UpstreamTimeoutError";
+  }
+}
+
 const SAFE_ENV_KEYS = new Set([
   "PATH",
   "PATHEXT",
@@ -208,7 +215,7 @@ export class StdioMcpUpstream implements McpUpstream {
     return new Promise<JsonRpcResponse>((resolve, reject) => {
       const timer = setTimeout(() => {
         this.pending.delete(internalId);
-        reject(new Error(`Upstream MCP request timed out after ${this.timeoutMs}ms`));
+        reject(new UpstreamTimeoutError(`Upstream MCP request timed out after ${this.timeoutMs}ms`));
       }, this.timeoutMs);
 
       this.pending.set(internalId, { originalId, resolve, reject, timer });
@@ -286,13 +293,17 @@ export class HttpMcpUpstream implements McpUpstream {
 
   async send(message: JsonRpcRequest): Promise<JsonRpcResponse | null> {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), this.timeoutMs);
+    let timedOut = false;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, this.timeoutMs);
     try {
       const res = await this.fetchImpl(this.url, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          Accept: "application/json",
+          Accept: "application/json, text/event-stream",
           ...this.headers,
         },
         body: JSON.stringify(message),
@@ -338,11 +349,41 @@ export class HttpMcpUpstream implements McpUpstream {
       }
       const text = new TextDecoder().decode(merged).trim();
       if (!text) return null;
-      const parsed: unknown = JSON.parse(text);
+      const contentType = (res.headers.get("content-type") ?? "").toLowerCase();
+      let jsonText = text;
+      if (contentType.includes("text/event-stream")) {
+        // Parse Streamable HTTP SSE response: take the matching JSON-RPC data frame.
+        const lines = text.split(/\r?\n/);
+        let matched: string | null = null;
+        for (const line of lines) {
+          if (!line.startsWith("data:")) continue;
+          const payload = line.slice(5).trim();
+          if (!payload || payload === "[DONE]") continue;
+          try {
+            const obj = JSON.parse(payload) as Record<string, unknown>;
+            if (obj && typeof obj === "object" && ("result" in obj || "error" in obj)) {
+              matched = payload;
+              if (message.id === undefined || obj.id === message.id) break;
+            }
+          } catch {
+            // Skip non-JSON SSE event
+          }
+        }
+        if (!matched) {
+          throw new Error("Upstream HTTP MCP SSE stream contained no JSON-RPC response");
+        }
+        jsonText = matched;
+      }
+      const parsed: unknown = JSON.parse(jsonText);
       if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
         throw new Error("Upstream HTTP MCP returned non-object JSON");
       }
       return parsed as JsonRpcResponse;
+    } catch (err) {
+      if (timedOut || (err instanceof Error && err.name === "AbortError")) {
+        throw new UpstreamTimeoutError(`Upstream HTTP MCP timed out after ${this.timeoutMs}ms`);
+      }
+      throw err;
     } finally {
       clearTimeout(timer);
     }

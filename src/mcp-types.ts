@@ -55,6 +55,8 @@ export interface McpPaywallOptions {
   ledgerFile?: string;
   host?: string;
   port?: number;
+  /** External public URL advertised in 402 resource.url when behind a reverse proxy / remote host. */
+  publicUrl?: string;
   corsOrigin?: string;
   nowSeconds?: () => number;
 }

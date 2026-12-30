@@ -1,3 +1,5 @@
+import http from "node:http";
+import https from "node:https";
 import type { JsonRpcRequest, JsonRpcResponse, McpToolDefinition } from "./mcp-types";
 import {
   decodePaymentRequired,
@@ -8,7 +10,7 @@ import {
   type PaymentPayload,
 } from "./nano402/x402";
 import type { AgentSpendPolicy } from "./policy";
-import type { NanoAgentSigner } from "./signer";
+import { AmbiguousBroadcastError, type NanoAgentSigner } from "./signer";
 
 const MAX_RESPONSE_BYTES = 1024 * 1024; // 1 MB
 const MAX_STDIN_LINE_BYTES = 256 * 1024; // 256 KB
@@ -126,6 +128,7 @@ export class AgentWalletMcpServer {
   private readonly signer: NanoAgentSigner;
   private readonly policy: AgentSpendPolicy;
   private readonly network: NanoNetwork;
+  private readonly customFetch: boolean;
   private readonly fetchImpl: typeof fetch;
   private readonly timeoutMs: number;
   private readonly nowSeconds: () => number;
@@ -134,16 +137,97 @@ export class AgentWalletMcpServer {
     this.signer = options.signer;
     this.policy = options.policy;
     this.network = options.network ?? "nano:mainnet";
+    this.customFetch = options.fetchImpl !== undefined;
     this.fetchImpl = options.fetchImpl ?? ((input, init) => fetch(input, init));
     this.timeoutMs = options.timeoutMs ?? 20_000;
     this.nowSeconds = options.nowSeconds ?? (() => Math.floor(Date.now() / 1000));
   }
 
-  private async fetchWithTimeout(url: string, init: RequestInit): Promise<Response> {
+  /**
+   * Executes an HTTP/HTTPS request pinned to a pre-validated IP address when using
+   * the default Node transport (blocks DNS rebinding between validation and connect).
+   */
+  private pinnedRequest(
+    url: URL,
+    init: RequestInit,
+    pinnedAddress: string,
+    pinnedFamily: 4 | 6
+  ): Promise<Response> {
+    return new Promise<Response>((resolve, reject) => {
+      const transport = url.protocol === "https:" ? https : http;
+      const reqHeaders: Record<string, string> = {};
+      new Headers(init.headers).forEach((v, k) => {
+        reqHeaders[k] = v;
+      });
+      const method = (init.method ?? "GET").toUpperCase();
+      const bodyStr = typeof init.body === "string" ? init.body : undefined;
+      if (bodyStr !== undefined && !reqHeaders["content-length"]) {
+        reqHeaders["content-length"] = String(Buffer.byteLength(bodyStr, "utf8"));
+      }
+      const req = transport.request(
+        {
+          protocol: url.protocol,
+          hostname: url.hostname.replace(/^\[|\]$/g, ""),
+          port: url.port ? Number(url.port) : url.protocol === "https:" ? 443 : 80,
+          path: `${url.pathname}${url.search}`,
+          method,
+          headers: reqHeaders,
+          servername: url.protocol === "https:" ? url.hostname : undefined,
+          lookup: (_host, opts, cb) => {
+            if (typeof opts === "object" && opts.all) {
+              cb(null, [{ address: pinnedAddress, family: pinnedFamily }]);
+            } else {
+              cb(null, pinnedAddress, pinnedFamily);
+            }
+          },
+        },
+        (res) => {
+          const headers = new Headers();
+          for (const [k, v] of Object.entries(res.headers)) {
+            if (typeof v === "string") headers.set(k, v);
+            else if (Array.isArray(v)) headers.set(k, v.join(", "));
+          }
+          const chunks: Buffer[] = [];
+          let total = 0;
+          res.on("data", (c: Buffer) => {
+            total += c.length;
+            if (total > MAX_RESPONSE_BYTES + 1) {
+              req.destroy(new Error(`HTTP response exceeded ${MAX_RESPONSE_BYTES} byte limit`));
+              return;
+            }
+            chunks.push(c);
+          });
+          res.on("end", () => {
+            const status = res.statusCode ?? 500;
+            const body = status === 204 || status === 304 ? null : Buffer.concat(chunks);
+            resolve(new Response(body, { status, headers }));
+          });
+          res.on("error", reject);
+        }
+      );
+      const timer = setTimeout(() => {
+        req.destroy(new Error(`HTTP request timed out after ${this.timeoutMs}ms`));
+      }, this.timeoutMs);
+      req.on("close", () => clearTimeout(timer));
+      req.on("error", reject);
+      if (bodyStr !== undefined) req.write(bodyStr);
+      req.end();
+    });
+  }
+
+  private async fetchWithTimeout(
+    url: URL,
+    init: RequestInit,
+    pinnedAddress?: string,
+    pinnedFamily?: 4 | 6
+  ): Promise<Response> {
+    if (!this.customFetch && pinnedAddress && pinnedFamily) {
+      return this.pinnedRequest(url, init, pinnedAddress, pinnedFamily);
+    }
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), this.timeoutMs);
     try {
-      return await this.fetchImpl(url, {
+      return await this.fetchImpl(url.toString(), {
         ...init,
         redirect: "manual", // Never silently follow redirects to SSRF targets!
         signal: controller.signal,
@@ -165,8 +249,14 @@ export class AgentWalletMcpServer {
     amountXno?: string;
     payTo?: string;
   }> {
-    const parsedUrl = await this.policy.assertResolvedHostAllowed(rawUrl);
-    const firstRes = await this.fetchWithTimeout(parsedUrl.toString(), init);
+    const resolved = await this.policy.resolveAndValidateHost(rawUrl);
+    const parsedUrl = resolved.url;
+    const firstRes = await this.fetchWithTimeout(
+      parsedUrl,
+      init,
+      resolved.pinnedAddress,
+      resolved.pinnedFamily
+    );
 
     if (firstRes.status !== 402) {
       return { response: firstRes, paid: false };
@@ -250,6 +340,7 @@ export class AgentWalletMcpServer {
     }
 
     let txHash: string | undefined;
+    let paymentSig: string | undefined;
     try {
       const sent = await this.signer.send(accepted.payTo, amountRaw);
       txHash = sent.hash;
@@ -270,13 +361,19 @@ export class AgentWalletMcpServer {
         resource: decoded.value.resource,
       };
 
+      paymentSig = encodeBase64Json(paymentPayload);
       const retryHeaders = new Headers(init.headers);
-      retryHeaders.set("PAYMENT-SIGNATURE", encodeBase64Json(paymentPayload));
+      retryHeaders.set("PAYMENT-SIGNATURE", paymentSig);
 
-      const paidRes = await this.fetchWithTimeout(parsedUrl.toString(), {
-        ...init,
-        headers: retryHeaders,
-      });
+      const paidRes = await this.fetchWithTimeout(
+        parsedUrl,
+        {
+          ...init,
+          headers: retryHeaders,
+        },
+        resolved.pinnedAddress,
+        resolved.pinnedFamily
+      );
 
       return {
         response: paidRes,
@@ -286,8 +383,14 @@ export class AgentWalletMcpServer {
         payTo: accepted.payTo,
       };
     } catch (err) {
-      if (!txHash) {
+      // NEVER rollback on AmbiguousBroadcastError — hold daily cap until reconciled!
+      if (!txHash && !(err instanceof AmbiguousBroadcastError)) {
         reservation.rollback();
+      }
+      if (txHash && paymentSig) {
+        throw new Error(
+          `Paid request retry failed after broadcasting ${txHash} (${rawToXno(amountRaw)} XNO to ${accepted.payTo}): ${err instanceof Error ? err.message : String(err)}. Resume with PAYMENT-SIGNATURE: ${paymentSig}`
+        );
       }
       throw err;
     }
@@ -352,7 +455,10 @@ export class AgentWalletMcpServer {
               amountXno: rawToXno(amountRaw),
             });
           } catch (err) {
-            if (!txHash) reservation.rollback();
+            // NEVER rollback daily cap reservation on ambiguous broadcast outcome!
+            if (!txHash && !(err instanceof AmbiguousBroadcastError)) {
+              reservation.rollback();
+            }
             throw err;
           }
         }

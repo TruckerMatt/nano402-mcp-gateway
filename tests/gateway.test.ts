@@ -9,7 +9,7 @@ import {
   type PaymentPayload,
 } from "../src/nano402/x402";
 import { createMcpPaywallServer, type McpPaywallInstance } from "../src/paywall-server";
-import { StdioMcpUpstream } from "../src/upstream";
+import { HttpMcpUpstream, StdioMcpUpstream, UpstreamTimeoutError } from "../src/upstream";
 import type { McpUpstream } from "../src/mcp-types";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -320,5 +320,126 @@ describe("MCP Paywall Proxy (stdio upstream + x402 v2 + prepaid sessions)", () =
       req.end();
     });
     expect(hostStatus).toBe(403);
+  });
+
+  it("advertises publicUrl, blocks notifications/cancelled, refunds one-shot failures, skips timeout refunds, and parses SSE upstreams", async () => {
+    const nowSec = 1_750_000_000;
+    const rpc = new MockNanoRpcClient();
+    let mode: "fail" | "timeout" | "ok" = "fail";
+    let sawCancel = false;
+
+    server = await createMcpPaywallServer({
+      upstream: {
+        async send(msg) {
+          if (msg.method === "notifications/cancelled") {
+            sawCancel = true;
+            return null;
+          }
+          if (mode === "timeout") throw new UpstreamTimeoutError("timed out");
+          if (mode === "fail") throw new Error("upstream crashed");
+          return { jsonrpc: "2.0", id: msg.id ?? null, result: { ok: true } };
+        },
+        async close() {},
+      },
+      payTo: MERCHANT,
+      defaultPriceXno: "0.0005",
+      publicUrl: "https://mcp.example.com",
+      rpcClient: rpc,
+      sessionSecret: "test-mcp-secret-0123456789abcdef",
+      nowSeconds: () => nowSec,
+      port: 0,
+    });
+
+    // 1. publicUrl advertised in 402 resource.url
+    const unpaid = await fetch(server.mcpUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "work" } }),
+    });
+    expect(unpaid.status).toBe(402);
+    const decoded = decodePaymentRequired(unpaid.headers.get("PAYMENT-REQUIRED")!);
+    expect(decoded.ok).toBe(true);
+    if (!decoded.ok) return;
+    expect(decoded.value.resource.url).toBe("https://mcp.example.com/mcp#tool:work");
+
+    // 2. notifications/cancelled blocked (403)
+    const cancelRes = await fetch(server.mcpUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", method: "notifications/cancelled", params: { requestId: 1 } }),
+    });
+    expect(cancelRes.status).toBe(403);
+    expect(sawCancel).toBe(false);
+
+    // 3. One-shot payment failure mints reusable refund session token
+    const accepted = decoded.value.accepts[0];
+    const hash1 = "F".repeat(64);
+    seedSend(rpc, hash1, accepted.amount, nowSec);
+    const sig1 = encodeBase64Json({
+      x402Version: 2,
+      accepted,
+      payload: { hash: hash1, challengeId: accepted.extra?.challengeId as string },
+      resource: decoded.value.resource,
+    });
+    const failRes = await fetch(server.mcpUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "PAYMENT-SIGNATURE": sig1 },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "work" } }),
+    });
+    expect(failRes.status).toBe(502);
+    const refundToken = failRes.headers.get("X-Nano402-Session");
+    expect(refundToken).toBeTruthy();
+
+    // Reuse refund token when upstream recovers!
+    mode = "ok";
+    const okRes = await fetch(server.mcpUrl, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${refundToken}`,
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "work" } }),
+    });
+    expect(okRes.status).toBe(200);
+
+    // 4. Timeout does NOT refund!
+    mode = "timeout";
+    const unpaid2 = await fetch(server.mcpUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "work" } }),
+    });
+    const dec2 = decodePaymentRequired(unpaid2.headers.get("PAYMENT-REQUIRED")!);
+    if (!dec2.ok) return;
+    const acc2 = dec2.value.accepts[0];
+    const hash2 = "9".repeat(64);
+    seedSend(rpc, hash2, acc2.amount, nowSec);
+    const sig2 = encodeBase64Json({
+      x402Version: 2,
+      accepted: acc2,
+      payload: { hash: hash2, challengeId: acc2.extra?.challengeId as string },
+      resource: dec2.value.resource,
+    });
+    const timeoutRes = await fetch(server.mcpUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "PAYMENT-SIGNATURE": sig2 },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "work" } }),
+    });
+    expect(timeoutRes.status).toBe(504);
+    expect(timeoutRes.headers.get("X-Nano402-Session")).toBeNull();
+    const timeoutJson = (await timeoutRes.json()) as { error: { data: { refunded: boolean } } };
+    expect(timeoutJson.error.data.refunded).toBe(false);
+
+    // 5. HttpMcpUpstream parses text/event-stream SSE response
+    const sseUpstream = new HttpMcpUpstream({
+      url: "https://upstream.example/mcp",
+      fetchImpl: async () =>
+        new Response('event: message\ndata: {"jsonrpc":"2.0","id":7,"result":{"sse":true}}\n\n', {
+          status: 200,
+          headers: { "Content-Type": "text/event-stream" },
+        }),
+    });
+    const sseRes = await sseUpstream.send({ jsonrpc: "2.0", id: 7, method: "tools/call" });
+    expect(sseRes?.result).toEqual({ sse: true });
   });
 });

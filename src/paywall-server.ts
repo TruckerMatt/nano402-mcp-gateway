@@ -37,6 +37,7 @@ import {
   type NanoNetwork,
 } from "./nano402/x402";
 import { PersistentLedgerClient } from "./persistent-ledger";
+import { UpstreamTimeoutError } from "./upstream";
 
 const MAX_BODY_BYTES = 256 * 1024;
 const TOPUP_RESOURCE = "POST session:topup";
@@ -186,7 +187,17 @@ export async function createMcpPaywallServer(
   const host = options.host ?? "127.0.0.1";
   const port = options.port ?? 4020;
   const wsUrl = options.wsUrl;
-  let advertisedBaseUrl = `http://${host.includes(":") && !host.startsWith("[") ? `[${host}]` : host}:${port}`;
+  let publicBaseUrl: string | undefined;
+  if (options.publicUrl !== undefined) {
+    const parsedPub = new URL(options.publicUrl);
+    if (parsedPub.protocol !== "http:" && parsedPub.protocol !== "https:") {
+      throw new Error("publicUrl must use http:// or https://");
+    }
+    publicBaseUrl = parsedPub.toString().replace(/\/+$/, "");
+  }
+  let advertisedBaseUrl =
+    publicBaseUrl ??
+    `http://${host.includes(":") && !host.startsWith("[") ? `[${host}]` : host}:${port}`;
 
   const isLoopbackHost = (h: string): boolean => {
     const lower = h.toLowerCase();
@@ -560,6 +571,12 @@ export async function createMcpPaywallServer(
           : {}),
       };
 
+      // Block unauthenticated notifications/cancelled so strangers cannot abort others' paid tool calls.
+      if (message.method === "notifications/cancelled") {
+        jsonRpcError(res, 403, reqId, -32001, "Cancellation notifications are not permitted on paid proxy");
+        return;
+      }
+
       // Free discovery methods & notifications
       if (message.method !== "tools/call") {
         try {
@@ -667,6 +684,7 @@ export async function createMcpPaywallServer(
       const resourceKey = `POST /mcp#tool:${toolName}`;
       const extraHeaders: Record<string, string> = {};
       let paidSession: { sessionId: string; amountRaw: string } | null = null;
+      let paidOneShotRaw: string | null = null;
       let authenticated = false;
 
       // 1. Check Bearer session token
@@ -847,6 +865,7 @@ export async function createMcpPaywallServer(
           network,
           payer: verification.payer,
         });
+        paidOneShotRaw = verification.amountRaw ?? verifiedChal.payload.a;
         authenticated = true;
       }
 
@@ -896,7 +915,7 @@ export async function createMcpPaywallServer(
         return;
       }
 
-      // 4. Paid — execute upstream tool (auto-refund session on upstream transport failure)
+      // 4. Paid — execute upstream tool (auto-refund on definite non-timeout failure, NEVER on timeout!)
       try {
         const upstreamRes = await options.upstream.send(cleanMessage);
         sendJson(
@@ -907,26 +926,52 @@ export async function createMcpPaywallServer(
         );
       } catch (err) {
         delete extraHeaders["PAYMENT-RESPONSE"];
+        const isTimeout = err instanceof UpstreamTimeoutError;
         let refunded = false;
-        if (paidSession) {
+        let refundToken: string | undefined;
+        let balanceRaw: string | undefined;
+
+        if (!isTimeout && paidSession) {
           try {
             const refund = await ledger.credit(
               paidSession.sessionId,
               paidSession.amountRaw
             );
             extraHeaders["X-Nano402-Balance-Raw"] = refund.balanceRaw;
+            balanceRaw = refund.balanceRaw;
+            refunded = true;
+          } catch {
+            refunded = false;
+          }
+        } else if (!isTimeout && paidOneShotRaw) {
+          // Refund one-shot payment as a reusable prepaid session token so payers never lose XNO.
+          try {
+            const refundSid = randomUUID();
+            const credit = await ledger.credit(refundSid, paidOneShotRaw);
+            refundToken = await signSessionToken(refundSid, sessionSecret, {
+              ttlSeconds: 86_400,
+              nowSeconds: getNow(),
+            });
+            extraHeaders["X-Nano402-Balance-Raw"] = credit.balanceRaw;
+            extraHeaders["X-Nano402-Session"] = refundToken;
+            balanceRaw = credit.balanceRaw;
             refunded = true;
           } catch {
             refunded = false;
           }
         }
+
         jsonRpcError(
           res,
-          502,
+          isTimeout ? 504 : 502,
           reqId,
           -32603,
           err instanceof Error ? err.message : "Upstream MCP error",
-          { refunded },
+          {
+            refunded,
+            ...(isTimeout ? { reason: "timeout_outcome_unknown" } : {}),
+            ...(refundToken ? { refundToken, balanceRaw } : {}),
+          },
           extraHeaders
         );
       }
@@ -960,7 +1005,7 @@ export async function createMcpPaywallServer(
       ? `[${displayHost}]`
       : displayHost;
   const url = `http://${formattedHost}:${actualPort}`;
-  advertisedBaseUrl = url;
+  advertisedBaseUrl = publicBaseUrl ?? url;
 
   return {
     host,

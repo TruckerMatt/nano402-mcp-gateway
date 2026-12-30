@@ -265,10 +265,18 @@ export class AgentSpendPolicy {
 
   /** Resolves DNS and validates every returned IP against SSRF rules. */
   public async assertResolvedHostAllowed(rawUrl: string): Promise<URL> {
+    const res = await this.resolveAndValidateHost(rawUrl);
+    return res.url;
+  }
+
+  /** Resolves DNS, validates every returned IP, and returns pinned address info for connect-time pinning. */
+  public async resolveAndValidateHost(
+    rawUrl: string
+  ): Promise<{ url: URL; pinnedAddress?: string; pinnedFamily?: 4 | 6 }> {
     const parsed = this.assertHostAllowed(rawUrl);
     const bare = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.+$/, "");
     if (parseIpv4(bare) !== null || bare.includes(":")) {
-      return parsed;
+      return { url: parsed };
     }
     const records = await dnsLookup(bare, { all: true, verbatim: true });
     if (records.length === 0) {
@@ -281,7 +289,12 @@ export class AgentSpendPolicy {
         );
       }
     }
-    return parsed;
+    const first = records[0];
+    return {
+      url: parsed,
+      pinnedAddress: first.address,
+      pinnedFamily: first.family === 6 ? 6 : 4,
+    };
   }
 
   public assertRecipientAllowed(address: string): string {

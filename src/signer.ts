@@ -1,21 +1,35 @@
 import { randomBytes } from "node:crypto";
-import { blake2b, bytesToHex, hexToBytes } from "./nano402/blake2b";
+import { blake2b, bytesToHex, computeStateBlockHash, hexToBytes } from "./nano402/blake2b";
 import type { NanoPaymentSigner } from "./nano402/client";
 import type { NanoSignedStateBlock } from "./nano402/rpc";
 import {
   isValidBlockHash,
+  isValidNanoAddress,
   normalizeNanoAddress,
   type NanoPaymentProof,
   type PaymentRequirements,
   type ResourceInfo,
 } from "./nano402/x402";
-import { block, wallet } from "./nano-web";
+import { block, tools, wallet } from "./nano-web";
 
 const ZERO_HASH = "0".repeat(64);
 const HEX_64_RE = /^[0-9a-fA-F]{64}$/;
 const HEX_128_RE = /^[0-9a-fA-F]{128}$/;
 const HEX_16_RE = /^[0-9a-fA-F]{16}$/;
+const UINT_RE = /^(?:0|[1-9]\d{0,38})$/;
+const UINT128_MAX = (1n << 128n) - 1n;
 const DEV_POW_THRESHOLD = 0xfff0000000000000n;
+const DEFINITIVE_REJECT_RE =
+  /bad signature|bad work|insufficient|unreceivable|negative|invalid block|not found/i;
+
+export class AmbiguousBroadcastError extends Error {
+  public readonly blockHash?: string;
+  constructor(message: string, blockHash?: string) {
+    super(message);
+    this.name = "AmbiguousBroadcastError";
+    this.blockHash = blockHash;
+  }
+}
 
 function bytesToLeUint64(bytes: Uint8Array): bigint {
   let result = 0n;
@@ -192,6 +206,160 @@ export class NanoAgentSigner implements NanoPaymentSigner {
     return { balanceRaw, receivableRaw };
   }
 
+  private parseAndVerifyStateBlock(
+    rawContents: unknown,
+    expectedHash: string,
+    expectedAccount?: string
+  ): {
+    account: string;
+    previous: string;
+    representative: string;
+    balanceRaw: bigint;
+    linkHex: string;
+    block: NanoSignedStateBlock;
+  } | null {
+    let parsed: unknown = rawContents;
+    if (typeof rawContents === "string") {
+      try {
+        parsed = JSON.parse(rawContents);
+      } catch {
+        return null;
+      }
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    const b = parsed as Record<string, unknown>;
+    if (
+      b.type !== "state" ||
+      typeof b.account !== "string" ||
+      !isValidNanoAddress(b.account) ||
+      typeof b.previous !== "string" ||
+      !HEX_64_RE.test(b.previous) ||
+      typeof b.representative !== "string" ||
+      !isValidNanoAddress(b.representative) ||
+      typeof b.balance !== "string" ||
+      !UINT_RE.test(b.balance) ||
+      typeof b.link !== "string" ||
+      typeof b.signature !== "string" ||
+      !HEX_128_RE.test(b.signature)
+    ) {
+      return null;
+    }
+    const bal = BigInt(b.balance);
+    if (bal < 0n || bal > UINT128_MAX) return null;
+    const account = normalizeNanoAddress(b.account);
+    if (expectedAccount && account !== normalizeNanoAddress(expectedAccount)) return null;
+    const rep = normalizeNanoAddress(b.representative);
+    let linkHex: string;
+    if (HEX_64_RE.test(b.link)) {
+      linkHex = b.link.toUpperCase();
+    } else if (isValidNanoAddress(b.link)) {
+      linkHex = tools.addressToPublicKey(normalizeNanoAddress(b.link)).toUpperCase();
+    } else {
+      return null;
+    }
+    const canonical: NanoSignedStateBlock = {
+      type: "state",
+      account,
+      previous: b.previous.toUpperCase(),
+      representative: rep,
+      balance: b.balance,
+      link: linkHex,
+      signature: b.signature.toUpperCase(),
+      work: typeof b.work === "string" ? b.work.toUpperCase() : "",
+    };
+    const computedHash = computeStateBlockHash(canonical);
+    if (!computedHash || computedHash !== expectedHash.toUpperCase()) return null;
+    const pubKey = tools.addressToPublicKey(account);
+    if (!tools.verifyBlock(pubKey, canonical)) return null;
+    return {
+      account,
+      previous: canonical.previous,
+      representative: rep,
+      balanceRaw: bal,
+      linkHex,
+      block: canonical,
+    };
+  }
+
+  private async verifyFrontierBlock(
+    frontier: string
+  ): Promise<{ balanceRaw: bigint; representative: string; frontier: string }> {
+    if (!HEX_64_RE.test(frontier) || frontier.toUpperCase() === ZERO_HASH) {
+      throw new Error("Account has invalid or missing frontier");
+    }
+    const data = await this.postRpc(this.rpcUrls, {
+      action: "block_info",
+      json_block: "true",
+      hash: frontier.toUpperCase(),
+    });
+    if (typeof data.error === "string") {
+      throw new Error(`Failed to verify frontier block: ${data.error}`);
+    }
+    const verified = this.parseAndVerifyStateBlock(data.contents, frontier, this.address);
+    if (!verified) {
+      throw new Error(
+        `RPC frontier block ${frontier.toUpperCase()} failed local hash/signature verification`
+      );
+    }
+    return {
+      frontier: frontier.toUpperCase(),
+      balanceRaw: verified.balanceRaw,
+      representative: verified.representative,
+    };
+  }
+
+  private async verifyReceivableSource(pendingHash: string): Promise<{ hash: string; amountRaw: bigint }> {
+    const srcData = await this.postRpc(this.rpcUrls, {
+      action: "block_info",
+      json_block: "true",
+      hash: pendingHash.toUpperCase(),
+    });
+    if (typeof srcData.error === "string") {
+      throw new Error(`Failed to verify receivable source block: ${srcData.error}`);
+    }
+    const src = this.parseAndVerifyStateBlock(srcData.contents, pendingHash);
+    if (!src) {
+      throw new Error(`Receivable block ${pendingHash.toUpperCase()} failed hash/signature verification`);
+    }
+    if (src.linkHex !== this.publicKey) {
+      throw new Error(`Receivable block ${pendingHash.toUpperCase()} does not target ${this.address}`);
+    }
+    if (src.previous === ZERO_HASH) {
+      throw new Error(`Receivable block ${pendingHash.toUpperCase()} is an open block, not a send`);
+    }
+    const prevData = await this.postRpc(this.rpcUrls, {
+      action: "block_info",
+      json_block: "true",
+      hash: src.previous,
+    });
+    if (typeof prevData.error === "string") {
+      throw new Error(`Failed to verify sender previous block: ${prevData.error}`);
+    }
+    const prev = this.parseAndVerifyStateBlock(prevData.contents, src.previous, src.account);
+    if (!prev) {
+      throw new Error(`Sender previous block ${src.previous} failed hash/signature verification`);
+    }
+    const delta = prev.balanceRaw - src.balanceRaw;
+    if (delta <= 0n) {
+      throw new Error(`Receivable block ${pendingHash.toUpperCase()} has non-positive send delta`);
+    }
+    return { hash: pendingHash.toUpperCase(), amountRaw: delta };
+  }
+
+  private async verifyOwnBlockOnChain(expectedHash: string): Promise<boolean> {
+    try {
+      const data = await this.postRpc(this.rpcUrls, {
+        action: "block_info",
+        json_block: "true",
+        hash: expectedHash.toUpperCase(),
+      });
+      if (typeof data.error === "string") return false;
+      return this.parseAndVerifyStateBlock(data.contents, expectedHash, this.address) !== null;
+    } catch {
+      return false;
+    }
+  }
+
   public async getAccountState(): Promise<{
     opened: boolean;
     frontier: string;
@@ -214,12 +382,13 @@ export class NanoAgentSigner implements NanoPaymentSigner {
       }
       throw new Error(data.error);
     }
+    const frontier = typeof data.frontier === "string" ? data.frontier.toUpperCase() : "";
+    const verified = await this.verifyFrontierBlock(frontier);
     return {
       opened: true,
-      frontier: String(data.frontier),
-      balanceRaw: String(data.balance),
-      representative:
-        typeof data.representative === "string" ? data.representative : this.address,
+      frontier: verified.frontier,
+      balanceRaw: verified.balanceRaw.toString(),
+      representative: verified.representative,
     };
   }
 
@@ -239,10 +408,11 @@ export class NanoAgentSigner implements NanoPaymentSigner {
       const received: string[] = [];
       let state = await this.getAccountState();
 
-      for (const [hash, entry] of Object.entries(blocksObj as Record<string, unknown>)) {
-        if (!isValidBlockHash(hash) || !entry || typeof entry !== "object") continue;
-        const amountRaw = (entry as { amount?: unknown }).amount;
-        if (typeof amountRaw !== "string" || !/^\d+$/.test(amountRaw)) continue;
+      for (const [hash] of Object.entries(blocksObj as Record<string, unknown>)) {
+        if (!isValidBlockHash(hash)) continue;
+        // Verify source send block + sender previous block and derive exact amount locally!
+        const verifiedSrc = await this.verifyReceivableSource(hash);
+        const amountRaw = verifiedSrc.amountRaw.toString();
 
         const workRoot = state.opened ? state.frontier : this.publicKey;
         const work = await this.getWork(workRoot);
@@ -252,25 +422,59 @@ export class NanoAgentSigner implements NanoPaymentSigner {
             toAddress: this.address,
             representativeAddress: state.representative,
             frontier: state.frontier,
-            transactionHash: hash.toUpperCase(),
+            transactionHash: verifiedSrc.hash,
             amountRaw,
             work,
           },
           this.#privateKey
         );
-        const proc = await this.postRpc(this.rpcUrls, {
-          action: "process",
-          json_block: "true",
-          subtype: "receive",
-          block: signed,
-        });
+        const expectedHash = computeStateBlockHash(signed);
+        if (!expectedHash) {
+          throw new Error("Failed to compute signed receive state block hash");
+        }
+        const subtype = state.opened ? "receive" : "open";
+        let proc: Record<string, unknown>;
+        try {
+          proc = await this.postRpc(this.rpcUrls, {
+            action: "process",
+            json_block: "true",
+            subtype,
+            block: signed,
+          });
+        } catch (err) {
+          if (await this.verifyOwnBlockOnChain(expectedHash)) {
+            received.push(expectedHash);
+            state = {
+              opened: true,
+              frontier: expectedHash,
+              balanceRaw: (BigInt(state.balanceRaw) + verifiedSrc.amountRaw).toString(),
+              representative: state.representative,
+            };
+            continue;
+          }
+          throw new AmbiguousBroadcastError(
+            `Receive broadcast ambiguous: ${err instanceof Error ? err.message : "network error"}`,
+            expectedHash
+          );
+        }
         if (typeof proc.hash === "string" && isValidBlockHash(proc.hash)) {
           const recHash = proc.hash.toUpperCase();
+          if (recHash !== expectedHash) {
+            throw new AmbiguousBroadcastError("RPC returned mismatched receive hash", expectedHash);
+          }
           received.push(recHash);
           state = {
             opened: true,
             frontier: recHash,
-            balanceRaw: (BigInt(state.balanceRaw) + BigInt(amountRaw)).toString(),
+            balanceRaw: (BigInt(state.balanceRaw) + verifiedSrc.amountRaw).toString(),
+            representative: state.representative,
+          };
+        } else if (await this.verifyOwnBlockOnChain(expectedHash)) {
+          received.push(expectedHash);
+          state = {
+            opened: true,
+            frontier: expectedHash,
+            balanceRaw: (BigInt(state.balanceRaw) + verifiedSrc.amountRaw).toString(),
             representative: state.representative,
           };
         }
@@ -309,19 +513,46 @@ export class NanoAgentSigner implements NanoPaymentSigner {
         this.#privateKey
       ) as NanoSignedStateBlock;
 
-      const proc = await this.postRpc(this.rpcUrls, {
-        action: "process",
-        json_block: "true",
-        subtype: "send",
-        block: signed,
-      });
-      if (typeof proc.error === "string") {
-        throw new Error(`Broadcast rejected: ${proc.error}`);
+      const expectedHash = computeStateBlockHash(signed);
+      if (!expectedHash) {
+        throw new Error("Failed to compute signed state block hash");
       }
-      if (typeof proc.hash !== "string" || !isValidBlockHash(proc.hash)) {
-        throw new Error("RPC process did not return a valid block hash");
+
+      let proc: Record<string, unknown>;
+      try {
+        proc = await this.postRpc(this.rpcUrls, {
+          action: "process",
+          json_block: "true",
+          subtype: "send",
+          block: signed,
+        });
+      } catch (err) {
+        if (await this.verifyOwnBlockOnChain(expectedHash)) {
+          return { hash: expectedHash, block: signed };
+        }
+        throw new AmbiguousBroadcastError(
+          `Broadcast outcome ambiguous: ${err instanceof Error ? err.message : "network error"}`,
+          expectedHash
+        );
       }
-      return { hash: proc.hash.toUpperCase(), block: signed };
+      if (typeof proc.hash === "string" && isValidBlockHash(proc.hash)) {
+        const returnedHash = proc.hash.toUpperCase();
+        if (returnedHash !== expectedHash) {
+          throw new AmbiguousBroadcastError(
+            "RPC returned hash that does not match signed block",
+            expectedHash
+          );
+        }
+        return { hash: expectedHash, block: signed };
+      }
+      const errMsg = typeof proc.error === "string" ? proc.error : "Unknown RPC process error";
+      if (await this.verifyOwnBlockOnChain(expectedHash)) {
+        return { hash: expectedHash, block: signed };
+      }
+      if (DEFINITIVE_REJECT_RE.test(errMsg) && !/old block|already exists|already known/i.test(errMsg)) {
+        throw new Error(`Broadcast rejected: ${errMsg}`);
+      }
+      throw new AmbiguousBroadcastError(`Broadcast outcome ambiguous: ${errMsg}`, expectedHash);
     });
   }
 

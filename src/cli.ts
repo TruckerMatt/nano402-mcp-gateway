@@ -32,6 +32,7 @@ PROXY OPTIONS:
   --network <id>             nano:mainnet (default) | nano:test | nano:beta
   --port <n>                 Listen port (default: 4020)
   --host <addr>              Listen host (default: 127.0.0.1)
+  --public-url <url>         External URL advertised in 402 responses (required for remote proxies)
   --session-secret <hex>     Or set NANO402_SESSION_SECRET env var
   --ledger-file <path>       Persist sessions & claimed blocks across restarts
   --invoice-mode <mode>      raw (default, best for agents) | wallet
@@ -78,6 +79,7 @@ async function runProxy(argv: string[]): Promise<void> {
   let network: NanoNetwork = "nano:mainnet";
   let port = 4020;
   let host = "127.0.0.1";
+  let publicUrl: string | undefined;
   let sessionSecret = process.env.NANO402_SESSION_SECRET;
   delete process.env.NANO402_SESSION_SECRET;
   let ledgerFile: string | undefined;
@@ -142,6 +144,9 @@ async function runProxy(argv: string[]): Promise<void> {
       case "--host":
         host = val;
         break;
+      case "--public-url":
+        publicUrl = val;
+        break;
       case "--session-secret":
         console.error(
           "[nano402-mcp] Warning: passing --session-secret on CLI may expose it in process listings; prefer NANO402_SESSION_SECRET env var."
@@ -178,6 +183,10 @@ async function runProxy(argv: string[]): Promise<void> {
     ? new StdioMcpUpstream({ command: upstreamCmd, args: upstreamArgs })
     : new HttpMcpUpstream({ url: upstreamUrl! });
 
+  if (!ledgerFile) {
+    console.error("[nano402-mcp] Warning: running without --ledger-file; sessions and replay markers reset on restart.");
+  }
+
   const server = await createMcpPaywallServer({
     upstream,
     payTo,
@@ -192,6 +201,7 @@ async function runProxy(argv: string[]): Promise<void> {
     invoiceMode,
     host,
     port,
+    publicUrl,
     corsOrigin,
   });
 
@@ -294,6 +304,10 @@ function runWallet(argv: string[]): void {
     console.error(
       "[nano402-mcp] Warning: running with open host/recipient allowlists. Set --allow-hosts and/or --allow-recipients to mitigate prompt-injection spend risk."
     );
+  }
+
+  if (!ledgerFile) {
+    console.error("[nano402-mcp] Warning: running wallet without --ledger-file; daily spend caps reset on restart.");
   }
 
   const server = new AgentWalletMcpServer({ signer, policy });
