@@ -101,7 +101,12 @@ describe("AgentWalletMcpServer end-to-end with Nano402 MCP Paywall", () => {
       },
       async blockInfo(hash) {
         const rec = processed.get(hash.toUpperCase());
-        if (!rec) return { error: "Block not found" };
+        if (!rec) {
+          const earlier = blockStore.get(hash.toUpperCase());
+          return earlier
+            ? { block_account: earlier.account, confirmed: "true", contents: earlier }
+            : { error: "Block not found" };
+        }
         return {
           block_account: rec.block.account,
           amount: rec.amount,
@@ -298,11 +303,25 @@ describe("AgentWalletMcpServer end-to-end with Nano402 MCP Paywall", () => {
     // Cap MUST still be reserved (remaining 0)!
     expect(policy.getStatus().remainingTodayXno).toBe("0");
 
-    const second = await mcp.handleJsonRpc({
+    // The same call again offers the same block again; it is not a second payment.
+    const repeated = await mcp.handleJsonRpc({
       jsonrpc: "2.0",
       id: 2,
       method: "tools/call",
       params: { name: "nano_send", arguments: { to: MERCHANT, amountXno: "0.005" } },
+    });
+    const textOf = (res: typeof first) =>
+      (JSON.parse((res?.result as { content: Array<{ text: string }> }).content[0].text)) as {
+        txHash?: string;
+      };
+    expect(textOf(repeated).txHash).toMatch(/^[0-9A-F]{64}$/);
+    expect(textOf(repeated).txHash).toBe(textOf(first).txHash);
+
+    const second = await mcp.handleJsonRpc({
+      jsonrpc: "2.0",
+      id: 3,
+      method: "tools/call",
+      params: { name: "nano_send", arguments: { to: MERCHANT, amountXno: "0.004" } },
     });
     expect((second?.result as { isError?: boolean }).isError).toBe(true);
     const secondText = (second?.result as { content: Array<{ text: string }> }).content[0].text;
