@@ -1065,7 +1065,13 @@ export class NanoAgentSigner implements NanoPaymentSigner {
     // A block that was built on refused ones can be published only after them.
     let first: SentBlock = entry;
     for (let before; (before = this.offered.get(first.block.previous.toUpperCase())); ) first = before;
-    const place = await this.placeOf({ hash: first.hash, previous: first.block.previous }, state);
+    const parent = first.block.previous.toUpperCase();
+    const place = await this.placeOf({ hash: first.hash, previous: parent }, state);
+    if (place === "undecided" && !this.unconfirmed.some((u) => u.hash === parent)) {
+      // The block before it may be a lost one that is no longer remembered.
+      const before = await this.poll((url) => this.nodeHas(url, parent));
+      if (before.yes === 0 && before.no > 0) return "orphaned";
+    }
     if (first !== entry) {
       if (place === "included") {
         this.setOutcome(first.hash, "accepted", "");

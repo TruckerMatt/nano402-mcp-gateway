@@ -515,6 +515,25 @@ describe("payments reported as sent by the word of one node", () => {
     expect(spent(honest)).toBe(xnoToRaw("0.25") + 1n);
   });
 
+  it("do not block a payment that was built on them once they are forgotten", async () => {
+    const honest = opened();
+    const node = copyOf(honest);
+    const ledgerFile = tempLedger();
+    const before = start(ledgerFile, { a: node });
+    await before.send("0.5", OTHER);
+    clock.now += 2 * HOUR;
+    node.before = losesBlocks;
+    const lost = await before.send("0.25");
+    expect(lost).toMatchObject({ code: "PAYMENT_UNKNOWN" });
+    before.policy.close();
+    clock.now += 23 * HOUR; // only the second payment is still in the ledger file
+    const after = start(ledgerFile, { a: honest });
+    const sent = await after.send("0.25");
+    expect(sent).toMatchObject({ sent: true });
+    expect(sent.hash).not.toBe(lost.txHash);
+    expect(honest.processed).toEqual([sent.hash]);
+  });
+
   it("never have their hash reported for a second payment while they can be made", async () => {
     const { honest, node, t, hashes } = await unconfirmed(["0.5"]);
     // The node refuses the payment for now, so another one is tried on the real chain.
@@ -592,7 +611,10 @@ describe("random calls, faults, restarts and given up payments", () => {
     };
   }
   const { FUZZ_SEEDS } = process.env;
-  const SEEDS = Array.from({ length: Number(FUZZ_SEEDS ?? 12) }, (_, i) => i + 1);
+  // Set FUZZ_SEEDS for a longer run. The listed seeds once found a mistake.
+  const SEEDS = FUZZ_SEEDS
+    ? Array.from({ length: Number(FUZZ_SEEDS) }, (_, i) => i + 1)
+    : [1, 2, 3, 5, 8, 43, 734, 837, 842];
 
   it.each([ONE, TWO])("one call, one payment, with %s", async (rpcUrl) => {
     const problems: string[] = [];
