@@ -614,7 +614,7 @@ describe("random calls, faults, restarts and given up payments", () => {
   // Set FUZZ_SEEDS for a longer run. The listed seeds once found a mistake.
   const SEEDS = FUZZ_SEEDS
     ? Array.from({ length: Number(FUZZ_SEEDS) }, (_, i) => i + 1)
-    : [1, 2, 3, 5, 8, 43, 734, 837, 842];
+    : [1, 2, 3, 5, 8, 43, 734, 837, 842, 1092, 1564];
 
   it.each([ONE, TWO])("one call, one payment, with %s", async (rpcUrl) => {
     const problems: string[] = [];

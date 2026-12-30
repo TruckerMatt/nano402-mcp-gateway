@@ -902,6 +902,17 @@ export class NanoAgentSigner implements NanoPaymentSigner {
   }
 
   /**
+   * Whether no node has a block that is no longer remembered here, over 24 hours after it was
+   * signed. Then nothing that was built on it can be published before it, and the next block at
+   * the end of the nodes' chain takes the place of all of them.
+   */
+  private async isLost(hash: string): Promise<boolean> {
+    if (hash === ZERO_HASH) return false;
+    const { yes, no } = await this.poll((url) => this.nodeHas(url, hash.toUpperCase()));
+    return yes === 0 && no > 0;
+  }
+
+  /**
    * Gives up our own idea of the chain for the one that the nodes have. With `onlyIfTaken`, only
    * if a node proves that another block has the place of one of ours. Returns whether it did.
    */
@@ -911,11 +922,13 @@ export class NanoAgentSigner implements NanoPaymentSigner {
     this.head = null;
     this.passedFrontiers.clear();
     const { states, notFound } = await this.reportedStates();
+    const isLost = await this.isLost(chain[0].block.previous);
     let best: { state: AccountState; nodes: number; places: Place[] } | null = null;
     for (const { state, nodes } of states) {
       const places: Place[] = [];
       for (const { hash, block: b } of chain) {
-        places.push(await this.placeOf({ hash, previous: b.previous }, state));
+        const place = await this.placeOf({ hash, previous: b.previous }, state);
+        places.push(place === "undecided" && isLost ? "taken" : place);
       }
       if (places.at(-1) === "included") continue;
       if (onlyIfTaken && !places.includes("taken")) continue;
@@ -934,10 +947,9 @@ export class NanoAgentSigner implements NanoPaymentSigner {
       this.offered.set(entry.hash, { ...entry, outcome: "refused", reason, retracted: true });
       if (entry.isSend) this.observer?.onOutcome?.(entry.hash, "refused", false);
     }
-    // The other chain may end in one of our own blocks that had been given up.
-    if (best && this.offered.has(best.state.frontier)) {
-      this.setOutcome(best.state.frontier, "accepted", "", best.nodes >= 2);
-    } else this.head = best?.state ?? null;
+    // `head` stays empty: the other chain is only what a node claims, so it is asked for anew each
+    // time. Unless it ends in one of our own blocks that had been given up.
+    if (best) this.setOutcome(best.state.frontier, "accepted", "", best.nodes >= 2);
     return true;
   }
 
@@ -1067,11 +1079,8 @@ export class NanoAgentSigner implements NanoPaymentSigner {
     for (let before; (before = this.offered.get(first.block.previous.toUpperCase())); ) first = before;
     const parent = first.block.previous.toUpperCase();
     const place = await this.placeOf({ hash: first.hash, previous: parent }, state);
-    if (place === "undecided" && !this.unconfirmed.some((u) => u.hash === parent)) {
-      // The block before it may be a lost one that is no longer remembered.
-      const before = await this.poll((url) => this.nodeHas(url, parent));
-      if (before.yes === 0 && before.no > 0) return "orphaned";
-    }
+    const isKnown = this.unconfirmed.some((u) => u.hash === parent);
+    if (place === "undecided" && !isKnown && (await this.isLost(parent))) return "orphaned";
     if (first !== entry) {
       if (place === "included") {
         this.setOutcome(first.hash, "accepted", "");
