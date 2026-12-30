@@ -1,0 +1,42 @@
+{
+  "name": "@nano402/mcp-gateway",
+  "version": "0.1.0",
+  "description": "Drop-in Nano402 (x402 v2) paywall proxy for any MCP server plus a policy-capped Nano spending wallet MCP server for AI agents",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/TruckerMatt/nano402-mcp-gateway.git"
+  },
+  "type": "module",
+  "bin": {
+    "nano402-mcp": "./dist/cli.js"
+  },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "build": "node scripts/build.mjs && tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "start": "node dist/cli.js"
+  },
+  "dependencies": {
+    "nanocurrency-web": "^2.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "esbuild": "^0.28.2",
+    "typescript": "^5.6.0",
+    "vitest": "^3.0.0"
+  }
+}

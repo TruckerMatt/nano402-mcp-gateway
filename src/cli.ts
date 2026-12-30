@@ -1,0 +1,330 @@
+import { randomBytes } from "node:crypto";
+import type { UniqueInvoiceMode } from "./nano402/challenge";
+import type { NanoNetwork } from "./nano402/x402";
+import { createMcpPaywallServer } from "./paywall-server";
+import { AgentSpendPolicy } from "./policy";
+import { NanoAgentSigner } from "./signer";
+import { HttpMcpUpstream, StdioMcpUpstream } from "./upstream";
+import { AgentWalletMcpServer } from "./wallet-mcp";
+
+const VERSION = "0.1.0";
+const DEFAULT_RPC_URL =
+  "https://rainstorm.city/api,https://app.natrium.io/api,https://rpc.nano.to";
+
+function printHelp(): void {
+  console.error(`
+nano402-mcp v${VERSION} — Nano402 MCP Paywall Proxy & AI Agent Spending Wallet
+
+USAGE:
+  nano402-mcp proxy [options]    Wrap any stdio or HTTP MCP server behind feeless XNO payments
+  nano402-mcp wallet [options]   Run a policy-capped Nano spending wallet MCP server over stdio
+
+PROXY OPTIONS:
+  --upstream-cmd <bin>       Upstream stdio MCP binary (spawned with shell: false)
+  --upstream-arg <arg>       Repeatable argument for --upstream-cmd
+  --upstream-url <url>       Upstream HTTP MCP endpoint URL
+  --pay-to <nano_addr>       Merchant Nano address (required)
+  --price <xno>              Default price per tool call (default: 0.0001)
+  --tool-price <name=xno>    Repeatable per-tool price override
+  --free-tools <a,b>         Comma-separated list of free tools
+  --rpc-url <urls>           Comma-separated Nano RPC URL(s)
+  --ws-url <url>             Optional Nano WebSocket URL advertised in 402s
+  --network <id>             nano:mainnet (default) | nano:test | nano:beta
+  --port <n>                 Listen port (default: 4020)
+  --host <addr>              Listen host (default: 127.0.0.1)
+  --session-secret <hex>     Or set NANO402_SESSION_SECRET env var
+  --ledger-file <path>       Persist sessions & claimed blocks across restarts
+  --invoice-mode <mode>      raw (default, best for agents) | wallet
+  --cors <origin>            Explicit Access-Control-Allow-Origin
+
+WALLET OPTIONS (reads NANO_AGENT_SEED from env — NEVER passed on CLI!):
+  --rpc-url <urls>           Comma-separated Nano RPC URL(s)
+  --work-url <url>           Optional PoW work_generate URL
+  --max-per-call <xno>       Max spend per call (default: 0.01)
+  --max-per-day <xno>        Rolling 24h max spend (default: 0.1)
+  --allow-hosts <a,b>        Comma-separated allowed target hostnames
+  --allow-recipients <a,b>   Comma-separated allowed nano_ recipient addresses
+  --allow-localhost          Permit loopback URLs (still blocks 169.254.169.254 & LAN)
+  --dev-pow                  Fallback to lightweight local dev PoW (for nano-devnet)
+  --dry-run                  Simulate payments without broadcasting blocks
+  --ledger-file <path>       Persist rolling 24h spend log across restarts
+`);
+}
+
+function parseFlagValue(argv: string[], i: number): { key: string; val: string; nextIdx: number } {
+  const raw = argv[i];
+  const eq = raw.indexOf("=");
+  if (eq >= 0) {
+    const key = raw.slice(0, eq);
+    const val = raw.slice(eq + 1);
+    if (!val) throw new Error(`Missing value for ${key}`);
+    return { key, val, nextIdx: i };
+  }
+  const val = argv[i + 1];
+  if (val === undefined || val === "") throw new Error(`Missing value for ${raw}`);
+  return { key: raw, val, nextIdx: i + 1 };
+}
+
+async function runProxy(argv: string[]): Promise<void> {
+  let upstreamCmd: string | undefined;
+  const upstreamArgs: string[] = [];
+  let upstreamUrl: string | undefined;
+  let payTo = "";
+  let defaultPriceXno = "0.0001";
+  const toolPrices: Record<string, string> = {};
+  const freeTools: string[] = [];
+  let rpcUrl = DEFAULT_RPC_URL;
+  let wsUrl: string | undefined;
+  let network: NanoNetwork = "nano:mainnet";
+  let port = 4020;
+  let host = "127.0.0.1";
+  let sessionSecret = process.env.NANO402_SESSION_SECRET;
+  delete process.env.NANO402_SESSION_SECRET;
+  let ledgerFile: string | undefined;
+  let invoiceMode: UniqueInvoiceMode = "raw";
+  let corsOrigin: string | undefined;
+
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === "-h" || arg === "--help") {
+      printHelp();
+      return;
+    }
+    const { key, val, nextIdx } = parseFlagValue(argv, i);
+    i = nextIdx;
+    switch (key) {
+      case "--upstream-cmd":
+        upstreamCmd = val;
+        break;
+      case "--upstream-arg":
+        upstreamArgs.push(val);
+        break;
+      case "--upstream-url":
+        upstreamUrl = val;
+        break;
+      case "--pay-to":
+        payTo = val;
+        break;
+      case "--price":
+        defaultPriceXno = val;
+        break;
+      case "--tool-price": {
+        const eq = val.indexOf("=");
+        if (eq <= 0 || eq === val.length - 1) {
+          throw new Error("--tool-price must be in format toolName=0.001");
+        }
+        toolPrices[val.slice(0, eq)] = val.slice(eq + 1);
+        break;
+      }
+      case "--free-tools":
+        freeTools.push(...val.split(",").map((s) => s.trim()).filter(Boolean));
+        break;
+      case "--rpc-url":
+        rpcUrl = val;
+        break;
+      case "--ws-url":
+        wsUrl = val;
+        break;
+      case "--network":
+        if (val !== "nano:mainnet" && val !== "nano:test" && val !== "nano:beta") {
+          throw new Error("--network must be nano:mainnet, nano:test, or nano:beta");
+        }
+        network = val;
+        break;
+      case "--port": {
+        const n = Number(val);
+        if (!Number.isInteger(n) || n < 0 || n > 65535) {
+          throw new Error("--port must be an integer 0..65535");
+        }
+        port = n;
+        break;
+      }
+      case "--host":
+        host = val;
+        break;
+      case "--session-secret":
+        console.error(
+          "[nano402-mcp] Warning: passing --session-secret on CLI may expose it in process listings; prefer NANO402_SESSION_SECRET env var."
+        );
+        sessionSecret = val;
+        break;
+      case "--ledger-file":
+        ledgerFile = val;
+        break;
+      case "--invoice-mode":
+        if (val !== "raw" && val !== "wallet") {
+          throw new Error("--invoice-mode must be raw or wallet");
+        }
+        invoiceMode = val;
+        break;
+      case "--cors":
+        corsOrigin = val;
+        break;
+      default:
+        throw new Error(`Unknown proxy option: ${key}`);
+    }
+  }
+
+  if (!payTo) throw new Error("--pay-to <nano_address> is required");
+  if ((upstreamCmd && upstreamUrl) || (!upstreamCmd && !upstreamUrl)) {
+    throw new Error("Specify exactly one of --upstream-cmd or --upstream-url");
+  }
+  if (!sessionSecret) {
+    sessionSecret = randomBytes(32).toString("hex");
+    console.error("[nano402-mcp] Generated ephemeral SESSION_SECRET (set NANO402_SESSION_SECRET for restarts).");
+  }
+
+  const upstream = upstreamCmd
+    ? new StdioMcpUpstream({ command: upstreamCmd, args: upstreamArgs })
+    : new HttpMcpUpstream({ url: upstreamUrl! });
+
+  const server = await createMcpPaywallServer({
+    upstream,
+    payTo,
+    defaultPriceXno,
+    toolPrices,
+    freeTools,
+    rpcUrl,
+    wsUrl,
+    network,
+    sessionSecret,
+    ledgerFile,
+    invoiceMode,
+    host,
+    port,
+    corsOrigin,
+  });
+
+  console.error(`[nano402-mcp] Paywall proxy listening on ${server.mcpUrl}`);
+  console.error(`[nano402-mcp] Merchant: ${server.payTo} | Default: ${defaultPriceXno} XNO | Network: ${server.network}`);
+
+  let closing = false;
+  const shutdown = async () => {
+    if (closing) return;
+    closing = true;
+    try {
+      await server.close();
+    } finally {
+      process.exit(0);
+    }
+  };
+  process.on("SIGINT", () => void shutdown());
+  process.on("SIGTERM", () => void shutdown());
+}
+
+function runWallet(argv: string[]): void {
+  let rpcUrl = DEFAULT_RPC_URL;
+  let workUrl: string | undefined;
+  let maxPerCallXno = "0.01";
+  let maxPerDayXno = "0.1";
+  let allowedHosts: string[] = [];
+  let allowedRecipients: string[] = [];
+  let allowLocalhost = false;
+  let devPow = false;
+  let dryRun = false;
+  let ledgerFile: string | undefined;
+
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === "-h" || arg === "--help") {
+      printHelp();
+      return;
+    }
+    if (arg === "--allow-localhost") {
+      allowLocalhost = true;
+      continue;
+    }
+    if (arg === "--dev-pow") {
+      devPow = true;
+      continue;
+    }
+    if (arg === "--dry-run") {
+      dryRun = true;
+      continue;
+    }
+    const { key, val, nextIdx } = parseFlagValue(argv, i);
+    i = nextIdx;
+    switch (key) {
+      case "--rpc-url":
+        rpcUrl = val;
+        break;
+      case "--work-url":
+        workUrl = val;
+        break;
+      case "--max-per-call":
+        maxPerCallXno = val;
+        break;
+      case "--max-per-day":
+        maxPerDayXno = val;
+        break;
+      case "--allow-hosts":
+        allowedHosts = val.split(",").map((s) => s.trim()).filter(Boolean);
+        break;
+      case "--allow-recipients":
+        allowedRecipients = val.split(",").map((s) => s.trim()).filter(Boolean);
+        break;
+      case "--ledger-file":
+        ledgerFile = val;
+        break;
+      default:
+        throw new Error(`Unknown wallet option: ${key}`);
+    }
+  }
+
+  const seed = process.env.NANO_AGENT_SEED;
+  delete process.env.NANO_AGENT_SEED;
+  if (!seed) {
+    throw new Error(
+      "Missing NANO_AGENT_SEED environment variable (64-hex legacy seed or 128-hex BIP39 seed)"
+    );
+  }
+
+  const signer = new NanoAgentSigner({ seed, rpcUrl, workUrl, devPow });
+  const policy = new AgentSpendPolicy({
+    maxPerCallXno,
+    maxPerDayXno,
+    allowedHosts,
+    allowedRecipients,
+    allowLocalhost,
+    dryRun,
+    ledgerFile,
+  });
+
+  if (!dryRun && (allowedHosts.length === 0 || allowedRecipients.length === 0)) {
+    console.error(
+      "[nano402-mcp] Warning: running with open host/recipient allowlists. Set --allow-hosts and/or --allow-recipients to mitigate prompt-injection spend risk."
+    );
+  }
+
+  const server = new AgentWalletMcpServer({ signer, policy });
+  console.error(
+    `[nano402-mcp] Agent wallet ready on stdio: ${signer.address} (cap: ${maxPerCallXno}/call, ${maxPerDayXno}/day, dryRun=${dryRun})`
+  );
+  server.startStdio();
+}
+
+async function main() {
+  const [sub, ...rest] = process.argv.slice(2);
+  if (!sub || sub === "-h" || sub === "--help") {
+    printHelp();
+    return;
+  }
+  if (sub === "-v" || sub === "--version") {
+    console.log(VERSION);
+    return;
+  }
+  if (sub === "proxy") {
+    await runProxy(rest);
+    return;
+  }
+  if (sub === "wallet") {
+    runWallet(rest);
+    return;
+  }
+  throw new Error(`Unknown subcommand "${sub}" (expected "proxy" or "wallet")`);
+}
+
+main().catch((err) => {
+  console.error(`[nano402-mcp] Error: ${err instanceof Error ? err.message : String(err)}`);
+  process.exit(1);
+});
