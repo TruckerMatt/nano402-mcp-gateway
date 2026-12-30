@@ -27,26 +27,12 @@ afterEach(async () => {
   }
 });
 
-function seedSend(rpc: MockNanoRpcClient, hash: string, amountRaw: string, nowSec: number) {
-  rpc.seedBlock(hash, {
-    block_account: PAYER,
-    amount: amountRaw,
-    height: "1",
-    local_timestamp: String(nowSec),
-    confirmed: true,
-    subtype: "send",
-    block: {
-      type: "state",
-      account: PAYER,
-      link_as_account: MERCHANT,
-      link: "0".repeat(64),
-      previous: "0".repeat(64),
-      representative: MERCHANT,
-      balance: "0",
-      signature: "0".repeat(128),
-      work: "0".repeat(16),
-    },
-  });
+/** Registers a confirmed payment whose amount can be proven from its block hashes. */
+function seedSend(rpc: MockNanoRpcClient, amountRaw: string, nowSec: number): string {
+  return rpc.registerSend(
+    { account: PAYER, representative: MERCHANT, payTo: MERCHANT, amountRaw },
+    { local_timestamp: String(nowSec) }
+  ).hash;
 }
 
 describe("MCP Paywall Proxy (stdio upstream + x402 v2 + prepaid sessions)", () => {
@@ -133,8 +119,7 @@ describe("MCP Paywall Proxy (stdio upstream + x402 v2 + prepaid sessions)", () =
     expect(decoded.ok).toBe(true);
     if (!decoded.ok) return;
     const accepted = decoded.value.accepts[0];
-    const hash = "C".repeat(64);
-    seedSend(rpc, hash, accepted.amount, nowSec);
+    const hash = seedSend(rpc, accepted.amount, nowSec);
 
     const payload: PaymentPayload = {
       x402Version: 2,
@@ -223,12 +208,12 @@ describe("MCP Paywall Proxy (stdio upstream + x402 v2 + prepaid sessions)", () =
     });
     expect(intentRes.status).toBe(200);
     const intent = (await intentRes.json()) as { intentToken: string; amountRaw: string };
-    seedSend(rpc, "D".repeat(64), intent.amountRaw, nowSec);
+    const topupHash = seedSend(rpc, intent.amountRaw, nowSec);
 
     const topupRes = await fetch(`${server.url}/sessions/topup`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ hash: "D".repeat(64), intentToken: intent.intentToken }),
+      body: JSON.stringify({ hash: topupHash, intentToken: intent.intentToken }),
     });
     expect(topupRes.status).toBe(200);
     const session = (await topupRes.json()) as { token: string; balanceRaw: string };
@@ -322,7 +307,7 @@ describe("MCP Paywall Proxy (stdio upstream + x402 v2 + prepaid sessions)", () =
     expect(hostStatus).toBe(403);
   });
 
-  it("advertises publicUrl, blocks notifications/cancelled, refunds one-shot failures, skips timeout refunds, and parses SSE upstreams", async () => {
+  it("advertises publicUrl, blocks notifications/cancelled, lets a failed one-shot payment resume, skips timeout refunds, and parses SSE upstreams", async () => {
     const nowSec = 1_750_000_000;
     const rpc = new MockNanoRpcClient();
     let mode: "fail" | "timeout" | "ok" = "fail";
@@ -371,36 +356,29 @@ describe("MCP Paywall Proxy (stdio upstream + x402 v2 + prepaid sessions)", () =
     expect(cancelRes.status).toBe(403);
     expect(sawCancel).toBe(false);
 
-    // 3. One-shot payment failure mints reusable refund session token
+    // 3. A one-shot payment whose call did not run can be used again with the same proof
     const accepted = decoded.value.accepts[0];
-    const hash1 = "F".repeat(64);
-    seedSend(rpc, hash1, accepted.amount, nowSec);
+    const hash1 = seedSend(rpc, accepted.amount, nowSec);
     const sig1 = encodeBase64Json({
       x402Version: 2,
       accepted,
       payload: { hash: hash1, challengeId: accepted.extra?.challengeId as string },
       resource: decoded.value.resource,
     });
-    const failRes = await fetch(server.mcpUrl, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", "PAYMENT-SIGNATURE": sig1 },
-      body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "work" } }),
-    });
+    const payWork = () =>
+      fetch(server!.mcpUrl, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "PAYMENT-SIGNATURE": sig1 },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "work" } }),
+      });
+    const failRes = await payWork();
     expect(failRes.status).toBe(502);
-    const refundToken = failRes.headers.get("X-Nano402-Session");
-    expect(refundToken).toBeTruthy();
+    const failJson = (await failRes.json()) as { error: { data: Record<string, unknown> } };
+    expect(failJson.error.data).toMatchObject({ resumable: true, outcome: "not_executed" });
 
-    // Reuse refund token when upstream recovers!
     mode = "ok";
-    const okRes = await fetch(server.mcpUrl, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${refundToken}`,
-      },
-      body: JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "work" } }),
-    });
-    expect(okRes.status).toBe(200);
+    expect((await payWork()).status).toBe(200);
+    expect((await payWork()).status).toBe(409);
 
     // 4. Timeout does NOT refund!
     mode = "timeout";
@@ -412,8 +390,7 @@ describe("MCP Paywall Proxy (stdio upstream + x402 v2 + prepaid sessions)", () =
     const dec2 = decodePaymentRequired(unpaid2.headers.get("PAYMENT-REQUIRED")!);
     if (!dec2.ok) return;
     const acc2 = dec2.value.accepts[0];
-    const hash2 = "9".repeat(64);
-    seedSend(rpc, hash2, acc2.amount, nowSec);
+    const hash2 = seedSend(rpc, acc2.amount, nowSec);
     const sig2 = encodeBase64Json({
       x402Version: 2,
       accepted: acc2,
@@ -433,13 +410,15 @@ describe("MCP Paywall Proxy (stdio upstream + x402 v2 + prepaid sessions)", () =
     // 5. HttpMcpUpstream parses text/event-stream SSE response
     const sseUpstream = new HttpMcpUpstream({
       url: "https://upstream.example/mcp",
-      fetchImpl: async () =>
-        new Response('event: message\ndata: {"jsonrpc":"2.0","id":7,"result":{"sse":true}}\n\n', {
-          status: 200,
-          headers: { "Content-Type": "text/event-stream" },
-        }),
+      fetchImpl: async (_url, init) => {
+        const { id } = JSON.parse(String(init?.body)) as { id: number };
+        return new Response(
+          `event: message\ndata: {"jsonrpc":"2.0","id":${id},"result":{"sse":true}}\n\n`,
+          { status: 200, headers: { "Content-Type": "text/event-stream" } }
+        );
+      },
     });
     const sseRes = await sseUpstream.send({ jsonrpc: "2.0", id: 7, method: "tools/call" });
-    expect(sseRes?.result).toEqual({ sse: true });
+    expect(sseRes).toEqual({ jsonrpc: "2.0", id: 7, result: { sse: true } });
   });
 });
