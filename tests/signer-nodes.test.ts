@@ -106,22 +106,24 @@ describe("N2: a block whose place was taken", () => {
     expect(t.spentToday()).toBeCloseTo(0.875);
   });
 
-  it("does not extend the lock with every attempt", async () => {
+  it("does not lock the wallet while a payment is unknown", async () => {
     const nano = opened();
     let now = Date.now();
     const t = setup(ONE, { a: nano }, { nowMs: () => now });
     nano.before = (body) => (body.action === "process" ? "drop" : undefined);
     const first = await t.send("0.5");
     expect(first.code).toBe("PAYMENT_UNKNOWN");
-    for (let hour = 1; hour <= 24; hour++) {
-      now += HOUR_MS;
-      expect(await t.send("0.25")).toMatchObject({ isError: true, code: "WALLET_BUSY" });
-    }
-    now += HOUR_MS;
+    now += 23 * HOUR_MS;
     nano.before = () => undefined;
-    expect(await t.send("0.25")).toMatchObject({ sent: true });
-    // It was offered until an hour ago, so its amount still counts.
+    const second = await t.send("0.25", OTHER);
+    expect(second).toMatchObject({ sent: true });
+    // The first one lost its place and was not published by the second call, but still counts.
+    expect(nano.processed).toEqual([second.hash]);
     expect(t.spentToday()).toBeCloseTo(0.75);
+    // Repeating the first call makes that payment, with a new block.
+    const again = await t.send("0.5");
+    expect(again).toMatchObject({ sent: true });
+    expect(nano.processed).toEqual([second.hash, again.hash]);
   });
 });
 
@@ -336,16 +338,20 @@ describe("C: one block is one payment", () => {
     const raw = xnoToRaw(amount);
     nano.before = (body) => (body.action === "process" ? { error: "Bad signature" } : undefined);
     await expect(signer.send(MERCHANT, raw, { paymentKey: "one" })).rejects.toThrow();
-    // While the first one is refused, the second would be the same block.
-    const attempt = signer.send(MERCHANT, raw, { paymentKey: "two" });
-    await expect(attempt).rejects.toMatchObject({ name: "DuplicateBlockError" });
-    expect(nano.offered.size).toBe(1);
-
+    const [lost] = nano.offered.keys();
     nano.before = () => undefined;
-    const two = await signer.send(MERCHANT, raw, { paymentKey: "two" });
-    const one = await signer.recallPayment("one");
-    expect(one!.hash).not.toBe(two.hash);
-    expect(nano.processed).toEqual([one!.hash, two.hash]);
+    // The second one gets the block of the first, which was not made. One call, one payment.
+    const takesOver: boolean[] = [];
+    const beforeBroadcast = (_sent: object, takes: boolean) => void takesOver.push(takes);
+    const two = await signer.send(MERCHANT, raw, { paymentKey: "two", beforeBroadcast });
+    expect(two.hash).toBe(lost);
+    expect(takesOver).toEqual([true]);
+    expect(nano.processed).toEqual([lost]);
+    // So the first one no longer has a block, and gets one of its own if it is still wanted.
+    expect(await signer.recallPayment("one")).toBeNull();
+    const one = await signer.send(MERCHANT, raw, { paymentKey: "one", beforeBroadcast });
+    expect(takesOver).toEqual([true, false]);
+    expect(nano.processed).toEqual([two.hash, one.hash]);
   });
 
   it("(b) sends nothing when the node shows the state before an identical payment", async () => {

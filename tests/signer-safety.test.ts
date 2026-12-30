@@ -129,13 +129,32 @@ describe.each([
     expect(t.spent()).toBeLessThanOrEqual(CAP);
   });
 
-  it("signs nothing else while an earlier block is unknown", async () => {
+  it("lets another payment only compete with an unknown one, and counts both", async () => {
     const t = setup(rpcUrl);
     t.nano.before = (body, url) =>
       isSlow(url) || body.action === "process" ? "drop" : undefined;
     const first = await t.send("0.01");
     expect(first).toMatchObject({ isError: true, code: "PAYMENT_UNKNOWN" });
-    expect((await t.send("0.005")).error).toMatch(/still unknown/);
+    const second = await t.send("0.005");
+    expect(second).toMatchObject({ isError: true, code: "PAYMENT_UNKNOWN" });
+    expect([...t.nano.offered.keys()]).toEqual([first.txHash, second.txHash]);
+    const [a, b] = t.nano.offered.values();
+    expect(a.previous).toBe(b.previous); // so at most one of them can be confirmed
+    expect(t.policy.getStatus()).toMatchObject({ reservedXno: "0.015", spentLast24hXno: "0" });
+  });
+
+  it("signs nothing while no node says what became of an earlier block", async () => {
+    const t = setup(rpcUrl);
+    let down = false;
+    t.nano.before = (body, url) =>
+      down || isSlow(url) || body.action === "process" ? "drop" : undefined;
+    const first = await t.send("0.01");
+    down = true;
+    expect(await t.send("0.005")).toMatchObject({
+      isError: true,
+      code: "WALLET_BUSY",
+      earlierTxHash: first.txHash,
+    });
     expect([...t.nano.offered.keys()]).toEqual([first.txHash]);
     expect(t.policy.getStatus()).toMatchObject({ reservedXno: "0.01", spentLast24hXno: "0" });
   });
@@ -416,7 +435,7 @@ describe("G2: a lying node cannot make the wallet send more than asked", () => {
     expect(res.skipped[0].reason).toMatch(/does not target/);
   });
 
-  it("finishes a receive with an unknown outcome before it sends", async () => {
+  it("finishes a receive with an unknown outcome when asked to receive again", async () => {
     const t = setup();
     t.nano.open(SENDER_SEED, xnoToRaw("50"));
     t.nano.sendTo(SENDER_SEED, AGENT, xnoToRaw("3"));
@@ -424,8 +443,22 @@ describe("G2: a lying node cannot make the wallet send more than asked", () => {
     const res = await callTool(t.server, "nano_receive_pending");
     expect(res.unresolved).toMatch(/^[0-9A-F]{64}$/);
     t.nano.before = () => undefined;
+    const again = await callTool(t.server, "nano_receive_pending");
+    expect(again.received).toEqual([res.unresolved]);
     expect(await t.send()).toMatchObject({ sent: true });
-    expect(t.nano.processed[0]).toBe(res.unresolved);
+    expect(t.nano.balance(AGENT)).toBe(START + xnoToRaw("2.99"));
+  });
+
+  it("does not lose money when a payment takes the place of an unknown receive", async () => {
+    const t = setup();
+    t.nano.open(SENDER_SEED, xnoToRaw("50"));
+    t.nano.sendTo(SENDER_SEED, AGENT, xnoToRaw("3"));
+    t.nano.before = (body) => (body.action === "process" ? "drop" : undefined);
+    await callTool(t.server, "nano_receive_pending");
+    t.nano.before = () => undefined;
+    const sent = await t.send();
+    expect(t.nano.processed).toEqual([sent.hash]);
+    expect((await callTool(t.server, "nano_receive_pending")).received).toHaveLength(1);
     expect(t.nano.balance(AGENT)).toBe(START + xnoToRaw("2.99"));
   });
 });

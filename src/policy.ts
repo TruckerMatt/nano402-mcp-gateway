@@ -35,9 +35,17 @@ export interface SpendRecord {
   signedAtMs?: number;
   /** Committed, but only one node says that it has the block. */
   unconfirmed?: boolean;
+  /**
+   * Was committed by the word of one node, and most likely reported as sent, before the others
+   * turned out not to have it. It may be offered again when a new block is built on it.
+   */
+  retracted?: boolean;
   /** The request this payment belongs to. */
   paymentKey?: string;
-  /** Set until the caller has been told that the payment succeeded, or can no longer use it. */
+  /**
+   * Set until the caller has been told that the payment succeeded, or can no longer use it.
+   * Without it, a payment that was not made is given up for good: its block is never offered again.
+   */
   unreported?: boolean;
   /** For HTTP 402 payments: the invoice, so that the proof can still be used after a restart. */
   invoice?: PendingPayment;
@@ -68,8 +76,16 @@ export interface SpendReservation {
   /**
    * Records the signed block. Must succeed before the block is given to any node. From then on
    * the amount cannot be freed: whoever has the block can publish it.
+   * With `takesOver`, an earlier payment that was not made gives this very block up. That happens
+   * in the same write, so the block always belongs to one payment and counts once. Returns the
+   * earlier payment.
    */
-  attachBlock(txHash: string, block: NanoSignedStateBlock, purpose?: PaymentPurpose): void;
+  attachBlock(
+    txHash: string,
+    block: NanoSignedStateBlock,
+    purpose?: PaymentPurpose,
+    takesOver?: boolean
+  ): SpendRecord | undefined;
   commit(txHash?: string, confirmed?: boolean): void;
   /** Frees the amount if nothing was signed yet. Otherwise it stays counted. */
   rollback(): void;
@@ -92,6 +108,7 @@ function isSpendRecord(e: unknown): e is SpendRecord {
     optionalString(r.paymentKey) &&
     (r.signedAtMs === undefined || Number.isFinite(r.signedAtMs)) &&
     (r.unconfirmed === undefined || typeof r.unconfirmed === "boolean") &&
+    (r.retracted === undefined || typeof r.retracted === "boolean") &&
     (r.unreported === undefined || typeof r.unreported === "boolean") &&
     (r.invoice === undefined ||
       (typeof r.invoice === "object" &&
@@ -464,14 +481,16 @@ export class AgentSpendPolicy {
       return {
         id,
         amountRaw,
-        attachBlock: (txHash, block, purpose = {}) => {
-          if (this.findByHash(txHash)) {
+        attachBlock: (txHash, block, purpose = {}, takesOver = false) => {
+          const earlier = this.findByHash(txHash);
+          const wasMade = earlier?.status === "committed" && !earlier.unconfirmed;
+          if (earlier && (wasMade || !takesOver)) {
             throw new DuplicateBlockError(
-              `Block ${txHash} already belongs to another payment. Nothing was sent. Try again later or use another amount.`,
+              `Block ${txHash} already belongs to another payment. Nothing was sent. Try again in a moment.`,
               txHash
             );
           }
-          save({
+          const next: SpendRecord = {
             ...latest,
             ...purpose,
             timestampMs: this.nowMs(),
@@ -479,7 +498,13 @@ export class AgentSpendPolicy {
             txHash: txHash.toUpperCase(),
             block,
             unreported: true,
+          };
+          this.update((records) => {
+            if (earlier) records.delete(earlier.id);
+            records.set(id, next);
           });
+          latest = next;
+          return earlier;
         },
         commit: (txHash, confirmed = true) =>
           save({
@@ -510,14 +535,19 @@ export class AgentSpendPolicy {
 
   /**
    * Call before a signed block is given to a node again: its amount then counts for another 24
-   * hours. Returns false when the block was signed over 24 hours ago or has left the window, and
-   * must not be offered any more. So repeated attempts cannot keep it open for ever.
+   * hours. Returns false when it must not be offered any more: it was signed over 24 hours ago,
+   * has left the window, or was given up. So repeated attempts cannot keep it open for ever.
    */
   public noteOffer(txHash: string): boolean {
     const record = this.findByHash(txHash);
     if (!record) return false;
-    if ((record.signedAtMs ?? record.timestampMs) < this.nowMs() - DAY_MS) return false;
-    this.update((records) => records.set(record.id, { ...record, timestampMs: this.nowMs() }));
+    if (record.status !== "committed" && !record.unreported && !record.retracted) return false;
+    // Ledger files of older versions do not have the time of signing.
+    const signedAtMs = record.signedAtMs ?? record.timestampMs;
+    if (signedAtMs < this.nowMs() - DAY_MS) return false;
+    this.update((records) =>
+      records.set(record.id, { ...record, signedAtMs, timestampMs: this.nowMs() })
+    );
     return true;
   }
 
@@ -538,6 +568,7 @@ export class AgentSpendPolicy {
         ...record,
         status: status[outcome],
         unconfirmed: (outcome === "accepted" && !confirmed) || undefined,
+        retracted: (outcome !== "accepted" && (wasMade || record.retracted)) || undefined,
         // Learning something does not make it count longer; being made just now does.
         timestampMs: outcome === "accepted" && !wasMade ? this.nowMs() : record.timestampMs,
       })
@@ -551,10 +582,15 @@ export class AgentSpendPolicy {
       .find((r) => r.unreported === true && r.paymentKey === paymentKey);
   }
 
-  /** The caller knows about this payment, or can no longer use it. Its amount still counts. */
-  public markReported(txHash: string): void {
+  /**
+   * The caller knows about this payment, or can no longer use it. If it was not made, it is
+   * given up for good. Its amount still counts. With `paymentKey`, only if the block still
+   * belongs to that request.
+   */
+  public markReported(txHash: string, paymentKey?: string): void {
     const record = this.findByHash(txHash);
     if (!record?.unreported) return;
+    if (paymentKey !== undefined && record.paymentKey !== paymentKey) return;
     const { unreported: _unreported, invoice: _invoice, ...rest } = record;
     this.update((records) => records.set(record.id, rest));
   }
@@ -615,6 +651,7 @@ export class AgentSpendPolicy {
           amountXno: rawToXno(r.amountRaw),
           to: r.to,
           status: r.status === "refused" ? "refused by the nodes, still counted" : "unknown",
+          ...(r.retracted ? { hadBeenReportedAsSent: true } : r.unreported ? {} : { givenUp: true }),
         })),
       recentSpends: paid.slice(-10).reverse().map((e) => ({
         timestampIso: new Date(e.timestampMs).toISOString(),

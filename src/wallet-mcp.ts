@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import http from "node:http";
 import https from "node:https";
 import { isIP } from "node:net";
@@ -14,7 +15,7 @@ import {
   xnoToRaw,
   type NanoNetwork,
 } from "./nano402/x402";
-import type { AgentSpendPolicy, PaymentPurpose, SpendReservation } from "./policy";
+import type { AgentSpendPolicy, PaymentPurpose, SpendRecord, SpendReservation } from "./policy";
 import {
   AmbiguousBroadcastError,
   BroadcastRejectedError,
@@ -54,6 +55,16 @@ class DryRunStop extends Error {
   constructor(public readonly amountRaw: bigint, public readonly payTo: string) {
     super("Dry run");
   }
+}
+
+/** What a tool call did besides its own payment. */
+interface CallNotes {
+  /** Earlier payments that were given to the nodes again. */
+  alsoOffered: Map<string, { to: string; amountXno: string }>;
+  /** Earlier payments that one node had confirmed, but that turned out not to be made. */
+  lost: Map<string, { to: string; amountXno: string }>;
+  /** Set when an earlier payment gave its block to this one. */
+  replaced?: { record?: SpendRecord };
 }
 
 /** The server used up the payment, but its answer did not arrive. */
@@ -107,7 +118,7 @@ const TOOL_DEFINITIONS: McpToolDefinition[] = [
   {
     name: "nano_send",
     description:
-      "Send Nano (XNO) to a valid recipient address subject to strict per-call, daily, and recipient allowlist policies.",
+      "Send Nano (XNO) to a valid recipient address subject to strict per-call, daily, and recipient allowlist policies. After PAYMENT_UNKNOWN, repeat the identical call: it continues with that payment. After sent: true, an identical call pays again.",
     inputSchema: {
       type: "object",
       properties: {
@@ -173,6 +184,12 @@ function confirmation(sent: SentBlock) {
     : { confirmed: true };
 }
 
+function describe(record?: SpendRecord): string {
+  if (!record) return "";
+  const signedAt = new Date(record.signedAtMs ?? record.timestampMs).toISOString();
+  return ` (${record.tool ?? "unknown tool"}, ${signedAt})`;
+}
+
 function paidSummary(result: PaidFetchResult) {
   return {
     status: result.status,
@@ -205,21 +222,23 @@ function paymentErrorDetails(err: unknown): Record<string, unknown> {
       code: err instanceof DuplicateBlockError ? "DUPLICATE_BLOCK" : "WALLET_BUSY",
       earlierTxHash: err.blockHash,
       retryable: true,
-      hint: "Nothing was sent for this call. The hash belongs to an earlier payment.",
+      hint: "Nothing was sent for this call, and it did not count. The hash belongs to an earlier payment.",
     };
   }
   if (!(err instanceof Nano402Error)) return {};
-  const details = err.details as { hash?: string; proof?: { hash?: string } } | undefined;
+  const details = err.details as
+    | { hash?: string; proof?: { hash?: string }; givenUp?: boolean }
+    | undefined;
   const txHash = details?.proof?.hash ?? details?.hash;
-  if (txHash === undefined) return { code: err.code };
+  if (txHash === undefined && !details?.givenUp) return { code: err.code };
   return {
     code: err.code,
     txHash,
     hint:
       err.code === "PAYMENT_REJECTED"
         ? "This payment was made but will not be accepted. Repeating the call makes a new payment."
-        : err.code === "PAYMENT_UNKNOWN" && (err.details as { givenUp?: boolean }).givenUp
-          ? "The invoice is too old for this payment to be used. Repeating the call makes a new payment."
+        : err.code === "PAYMENT_UNKNOWN" && details?.givenUp
+          ? "The invoice is too old for this payment to be used, and the wallet does not offer it any more. Repeating the call makes a new payment."
           : "Repeat the same call to continue with this payment; it does not pay again.",
   };
 }
@@ -235,6 +254,7 @@ export class AgentWalletMcpServer {
   private readonly pendingPayments = new Map<string, PendingPayment[]>();
   private readonly nowSeconds: () => number;
   private sendQueue: Promise<unknown> = Promise.resolve();
+  private readonly calls = new AsyncLocalStorage<CallNotes>();
 
   constructor(options: AgentWalletMcpOptions) {
     this.signer = options.signer;
@@ -251,12 +271,13 @@ export class AgentWalletMcpServer {
       .signedPayments()
       .sort((a, b) => (a.signedAtMs ?? a.timestampMs) - (b.signedAtMs ?? b.timestampMs));
     this.signer.restorePayments(
-      saved.map(({ block, status, paymentKey, unconfirmed, invoice }) => ({
+      saved.map(({ block, status, paymentKey, unconfirmed, retracted, invoice }) => ({
         block: block!,
         outcome:
           status === "committed" ? "accepted" : status === "refused" ? "refused" : "unknown",
         paymentKey,
         unconfirmed,
+        retracted,
         payBefore: invoice?.accepted.extra?.expiresAt,
       }))
     );
@@ -269,9 +290,20 @@ export class AgentWalletMcpServer {
         status === "committed" ? { ...rest, proof: { hash: txHash, block, challengeId } } : rest;
       this.keepPayments(tool, [...(this.pendingPayments.get(tool) ?? []), payment]);
     }
+    /** Mentions an earlier payment in the answer of the current tool call. */
+    const note = (list: "alsoOffered" | "lost", hash: string) => {
+      const record = this.policy.signedPayments().find((r) => r.txHash === hash);
+      if (!record) return;
+      const { to, amountRaw } = record;
+      this.calls.getStore()?.[list].set(hash, { to, amountXno: rawToXno(amountRaw) });
+    };
     this.signer.observer = {
       onOffer: (hash) => this.policy.noteOffer(hash),
+      onDependency: (hash) => note("alsoOffered", hash),
       onOutcome: (hash, outcome, confirmed) => {
+        if (outcome === "accepted") this.calls.getStore()?.lost.delete(hash);
+        const record = this.policy.signedPayments().find((r) => r.txHash === hash);
+        if (record?.status === "committed" && outcome !== "accepted") note("lost", hash);
         try {
           this.policy.settlePayment(hash, outcome, confirmed);
         } catch {
@@ -293,7 +325,11 @@ export class AgentWalletMcpServer {
       sent = await this.signer.send(to, amountRaw, {
         paymentKey: purpose.paymentKey,
         payBefore: purpose.invoice?.accepted.extra?.expiresAt,
-        beforeBroadcast: ({ hash, block }) => reservation.attachBlock(hash, block, purpose),
+        beforeBroadcast: ({ hash, block }, takesOver) => {
+          const record = reservation.attachBlock(hash, block, purpose, takesOver);
+          const notes = this.calls.getStore();
+          if (notes && takesOver) notes.replaced = { record };
+        },
       });
     } catch (err) {
       // Has no effect once a signed block is recorded: from then on the amount keeps counting.
@@ -486,12 +522,13 @@ export class AgentWalletMcpServer {
     const info: PaidInfo = {};
     const invoiceOf = (open: PendingPayment | undefined) =>
       open && this.policy.findUnreported(paymentKeyFor(open.accepted));
+    let usedKey: string | undefined;
     /** A payment was handed in and no clear answer came back, so the tool may have run. */
     let handedIn = false;
 
     const signer: NanoPaymentSigner = {
       pay: async (requirements, resource) => {
-        const paymentKey = paymentKeyFor(requirements);
+        const paymentKey = (usedKey = paymentKeyFor(requirements));
         const amountRaw = BigInt(requirements.amount);
         Object.assign(info, { amountRaw: requirements.amount, payTo: requirements.payTo });
         const proof = (sent: SentBlock) => ({
@@ -592,6 +629,7 @@ export class AgentWalletMcpServer {
       info.amountRaw = reused[0].accepted.amount;
       info.payTo = reused[0].accepted.payTo;
       info.txHash = reused[0].proof?.hash;
+      usedKey = paymentKeyFor(reused[0].accepted);
     }
     try {
       const response = await client.fetch(href, init);
@@ -612,30 +650,30 @@ export class AgentWalletMcpServer {
         throw new ResultLostError(proof.hash);
       }
       if (err.code !== "PAYMENT_UNKNOWN") throw err;
-      const record = invoiceOf(client.pendingPayments[0]);
-      if (!record?.txHash) throw err;
-      const { extra, maxTimeoutSeconds } = record.invoice!.accepted;
-      const expiry =
-        extra?.expiresAt ??
-        Math.floor((record.signedAtMs ?? record.timestampMs) / 1000) + maxTimeoutSeconds;
-      const givenUp = expiry + DEFAULT_LATE_PROOF_GRACE_SECONDS <= this.nowSeconds();
+      const open = client.pendingPayments[0];
+      if (!open) throw err;
+      // Without a record, the payment is too old, or its block went over to another payment.
+      const record = invoiceOf(open);
+      const signedAt = Math.floor((record?.signedAtMs ?? record?.timestampMs ?? 0) / 1000);
+      const expiry = open.accepted.extra?.expiresAt ?? signedAt + open.accepted.maxTimeoutSeconds;
+      const givenUp = !record || expiry + DEFAULT_LATE_PROOF_GRACE_SECONDS <= this.nowSeconds();
       if (givenUp) {
         // No server takes this payment any more, so let the next call get a new invoice.
         client.dropPendingPayment(href, method);
-        this.markReported(record.txHash);
+        if (record?.txHash) this.markReported(record.txHash, record.paymentKey);
       }
-      throw new Nano402Error("PAYMENT_UNKNOWN", err.message, { hash: record.txHash, givenUp });
+      throw new Nano402Error("PAYMENT_UNKNOWN", err.message, { hash: record?.txHash, givenUp });
     } finally {
       const kept = client.pendingPayments;
       this.keepPayments(toolLabel, [...(this.pendingPayments.get(toolLabel) ?? []), ...kept]);
       // Used up, or refused for good by the server.
-      if (info.txHash && kept.length === 0) this.markReported(info.txHash);
+      if (info.txHash && kept.length === 0) this.markReported(info.txHash, usedKey);
     }
   }
 
-  private markReported(txHash: string): void {
+  private markReported(txHash: string, paymentKey: string | undefined): void {
     try {
-      this.policy.markReported(txHash);
+      this.policy.markReported(txHash, paymentKey);
     } catch {
       // Only bookkeeping: at worst a later identical request gets this payment reported again.
     }
@@ -644,7 +682,7 @@ export class AgentWalletMcpServer {
   /** An earlier block for this request that can no longer be paid does not belong to it any more. */
   private closeEarlier(paymentKey: string): void {
     const earlier = this.policy.findUnreported(paymentKey);
-    if (earlier?.txHash) this.markReported(earlier.txHash);
+    if (earlier?.txHash) this.markReported(earlier.txHash, paymentKey);
   }
 
   private keepPayments(toolLabel: string, payments: PendingPayment[]): void {
@@ -656,8 +694,9 @@ export class AgentWalletMcpServer {
     const to = typeof args.to === "string" ? args.to.trim() : "";
     const amountXno = typeof args.amountXno === "string" ? args.amountXno.trim() : "";
     const amountRaw = xnoToRaw(amountXno);
-    // An identical earlier call that did not end in success is most likely being repeated.
-    // Look at it first: it may have gone through, and then nothing new must be sent.
+    // An identical earlier call that did not end in success is being repeated: this call goes on
+    // with that payment. It is a new payment if the earlier one was reported as sent, or if it
+    // was signed over 24 hours ago and was not made.
     const paymentKey = `nano_send:${this.policy.assertRecipientAllowed(to)}:${amountRaw}`;
     const earlier = this.policy.dryRun
       ? undefined
@@ -666,7 +705,7 @@ export class AgentWalletMcpServer {
       const sent = await this.signer.recallPayment(paymentKey);
       if (sent) {
         this.policy.settlePayment(sent.hash, "accepted", sent.confirmed !== false);
-        this.markReported(sent.hash);
+        this.markReported(sent.hash, paymentKey);
         return toolText({
           sent: true,
           repeated: true,
@@ -692,7 +731,7 @@ export class AgentWalletMcpServer {
       });
     }
     const sent = await this.pay(reservation, to, amountRaw, { paymentKey });
-    this.markReported(sent.hash);
+    this.markReported(sent.hash, paymentKey);
     return toolText({
       sent: true,
       hash: sent.hash,
@@ -703,7 +742,45 @@ export class AgentWalletMcpServer {
     });
   }
 
+  /** Runs a tool and adds to its answer what else happened to the wallet's payments. */
   private async handleToolCall(
+    name: string,
+    args: Record<string, unknown>
+  ): Promise<ReturnType<typeof toolText>> {
+    const notes: CallNotes = { alsoOffered: new Map(), lost: new Map() };
+    const result = await this.calls.run(notes, () => this.runTool(name, args));
+    const { alsoOffered, lost, replaced } = notes;
+    if (alsoOffered.size === 0 && lost.size === 0 && !replaced) return result;
+    const list = (payments: CallNotes["lost"]) =>
+      [...payments].map(([txHash, payment]) => ({ txHash, ...payment }));
+    return toolText(
+      {
+        ...(JSON.parse(result.content[0].text) as object),
+        ...(alsoOffered.size > 0
+          ? {
+              alsoOffered: list(alsoOffered),
+              alsoOfferedNote:
+                "These earlier payments had been reported as sent, but an RPC node did not have them. The next block builds on them, so they were given to the nodes again.",
+            }
+          : {}),
+        ...(lost.size > 0
+          ? {
+              notSent: list(lost),
+              notSentNote:
+                "These earlier payments had been reported as sent (confirmed: false), but the network does not have them. They were not made. Their amounts keep counting towards the caps for 24 hours.",
+            }
+          : {}),
+        ...(replaced
+          ? {
+              replacedNote: `An earlier payment with the same recipient and amount${describe(replaced.record)} was never made${replaced.record?.retracted ? ", although it had been reported as sent" : ""}. Its block now belongs to this payment, so only one of the two is paid.`,
+            }
+          : {}),
+      },
+      "isError" in result
+    );
+  }
+
+  private async runTool(
     name: string,
     args: Record<string, unknown>
   ): Promise<ReturnType<typeof toolText>> {
