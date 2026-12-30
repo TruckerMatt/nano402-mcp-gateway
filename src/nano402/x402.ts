@@ -888,7 +888,8 @@ function absoluteUrl(input: RequestInfo | URL): URL | null {
 
 /**
  * Where to send the proof when the 402 answer came through a redirect: undefined means the
- * original URL. Throws when another site asks for the payment, before anything is paid.
+ * original URL. Throws, before anything is paid, when another site asks for the payment, or when
+ * a browser could not deliver the proof: it hides where a redirect leads, see below.
  */
 export function paymentSubmitUrl(
   input: RequestInfo | URL,
@@ -903,7 +904,13 @@ export function paymentSubmitUrl(
       `The request was redirected to another site, ${origin}, which asks for payment. Nothing was paid; call that URL directly if you trust it.`
     );
   }
-  return ["GET", "HEAD"].includes(method.toUpperCase()) ? res.url : undefined;
+  if (["GET", "HEAD"].includes(method.toUpperCase())) return res.url;
+  if ((globalThis as { location?: unknown }).location) {
+    throw new Error(
+      `The request was redirected, and a browser cannot send a payment along with a redirected ${method.toUpperCase()} request. Nothing was paid; call ${res.url} directly.`
+    );
+  }
+  return undefined;
 }
 
 /**

@@ -618,13 +618,14 @@ export class Nano402Client {
       try {
         return await signer.pay(requirements, resource);
       } catch (err) {
-        // "Could not connect" says nothing about the earlier attempt.
-        const settled =
-          !retry || (err instanceof Nano402Error && err.code !== "WALLET_UNREACHABLE");
-        if (settled) throw err;
+        // An error now, such as "locked" or "too many requests", says nothing about the
+        // earlier attempt.
+        if (!retry) throw err;
         throw new Nano402Error(
           "PAYMENT_UNKNOWN",
-          "The wallet could not be asked about an earlier payment, which may have been sent. Try again.",
+          `The wallet did not say what became of an earlier payment, which may have been sent (${
+            err instanceof Error ? err.message : String(err)
+          }). Try again, or check the wallet and call dropPendingPayment() to pay anew.`,
           { accepted: requirements, cause: err }
         );
       }

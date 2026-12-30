@@ -109,8 +109,6 @@ function isLegacyBlock(info: BlockInfoResult): boolean {
 const EARLIEST_TIMESTAMP = 1_388_534_400;
 /** Honest nodes see a new block within seconds of each other. */
 const TIMESTAMP_TOLERANCE_SECONDS = 60;
-/** process() asks the next node when one has not answered after this long. */
-const BROADCAST_HEDGE_MS = 1000;
 
 function parseTimestamp(value: unknown): number {
   const ts = typeof value === "string" && /^\d{1,12}$/.test(value) ? Number(value) : 0;
@@ -278,7 +276,7 @@ export class HttpNanoRpcClient implements NanoRpcClient {
     let rejection: string | undefined;
     let unknown: string | undefined;
 
-    /** Final answer of this node, or null to go on with the next one. */
+    /** Final answer of this node, or null if another one may still have a better one. */
     const offer = async (url: string): Promise<ProcessResult | null> => {
       const res = await this.postJson<ProcessResult>(body, [url]);
       if (typeof res.hash === "string" && !res.error) {
@@ -296,25 +294,16 @@ export class HttpNanoRpcClient implements NanoRpcClient {
       return null;
     };
 
-    // Offering the identical block to several nodes is always safe, so a node that hangs is not
-    // waited for: the next one is asked after a short delay, and the first final answer counts.
-    const offers: Array<Promise<ProcessResult | null>> = [];
-    let accept!: (result: ProcessResult) => void;
-    const accepted = new Promise<ProcessResult>((resolve) => (accept = resolve));
-    for (const [i, url] of this.rpcUrls.entries()) {
-      const current = offer(url);
-      offers.push(current);
-      void current.then((result) => result && accept(result));
-      if (i === this.rpcUrls.length - 1) break;
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      const delay = new Promise<null>((resolve) => {
-        timer = setTimeout(() => resolve(null), BROADCAST_HEDGE_MS);
-      });
-      const early = await Promise.race([accepted, current, delay]);
-      clearTimeout(timer);
-      if (early) return early;
-    }
-    const final = await Promise.race([accepted, Promise.all(offers).then(() => null)]);
+    // Every node gets the block, since one that says it has it may be wrong. Offering the
+    // identical block several times is always safe. The first final answer counts.
+    const final = await new Promise<ProcessResult | null>((resolve) => {
+      const offers = this.rpcUrls.map((url) =>
+        offer(url).then((result) => {
+          if (result) resolve(result);
+        })
+      );
+      void Promise.all(offers).then(() => resolve(null));
+    });
     if (final) return final;
 
     if (unknown !== undefined) return { error: unknown };
