@@ -7,6 +7,7 @@ export {
 export {
   AmbiguousBroadcastError,
   BroadcastRejectedError,
+  DuplicateBlockError,
   NanoAgentSigner,
   UnresolvedPaymentError,
   type NanoAgentSignerOptions,

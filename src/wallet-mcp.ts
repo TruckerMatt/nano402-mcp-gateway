@@ -18,6 +18,8 @@ import type { AgentSpendPolicy, PaymentPurpose, SpendReservation } from "./polic
 import {
   AmbiguousBroadcastError,
   BroadcastRejectedError,
+  DuplicateBlockError,
+  UnresolvedPaymentError,
   paymentKeyFor,
   restorePaymentKey,
   type NanoAgentSigner,
@@ -27,6 +29,12 @@ import { SseReplyReader } from "./upstream";
 
 const MAX_RESPONSE_BYTES = 1024 * 1024; // 1 MB
 const MAX_STDIN_LINE_BYTES = 256 * 1024; // 256 KB
+
+/**
+ * Much longer than a gateway lets a tool run (30 s), plus the time it takes to check a payment:
+ * once the wallet hangs up, the result of a call that was paid for is lost.
+ */
+const DEFAULT_TIMEOUT_MS = 90_000;
 
 /** Set on responses that were cut off at MAX_RESPONSE_BYTES. */
 const TRUNCATED_HEADER = "x-nano402-truncated";
@@ -45,6 +53,15 @@ const FORBIDDEN_HEADERS = new Set([
 class DryRunStop extends Error {
   constructor(public readonly amountRaw: bigint, public readonly payTo: string) {
     super("Dry run");
+  }
+}
+
+/** The server used up the payment, but its answer did not arrive. */
+class ResultLostError extends Error {
+  constructor(public readonly txHash: string) {
+    super(
+      "The paid call most likely ran, but its result was lost: the answer did not arrive in time, and the server says that the payment has been used. Do not repeat the call just to get the result."
+    );
   }
 }
 
@@ -68,7 +85,7 @@ export interface AgentWalletMcpOptions {
   policy: AgentSpendPolicy;
   network?: NanoNetwork;
   fetchImpl?: typeof fetch;
-  /** Time limit for one HTTP request, including the response body. Defaults to 20 s. */
+  /** Time limit for one HTTP request, including the response body. Defaults to 90 s. */
   timeoutMs?: number;
   /** Longest wait between two attempts to hand in the same payment. Defaults to 10 s. */
   maxRetryDelayMs?: number;
@@ -146,6 +163,16 @@ function toolText(payload: unknown, isError = false) {
   };
 }
 
+function confirmation(sent: SentBlock) {
+  return sent.confirmed === false
+    ? {
+        confirmed: false,
+        confirmationNote:
+          "Only one RPC node says that it has this payment. If it is wrong, the payment was not made; the wallet checks that before its next payment.",
+      }
+    : { confirmed: true };
+}
+
 function paidSummary(result: PaidFetchResult) {
   return {
     status: result.status,
@@ -165,6 +192,22 @@ function paymentErrorDetails(err: unknown): Record<string, unknown> {
       hint: "Repeat the same call to continue with this payment; it does not pay twice.",
     };
   }
+  if (err instanceof ResultLostError) {
+    return {
+      code: "RESULT_LOST",
+      txHash: err.txHash,
+      retryable: false,
+      hint: "Repeating the call makes a NEW payment and may run the tool a second time. Ask the user first.",
+    };
+  }
+  if (err instanceof DuplicateBlockError || err instanceof UnresolvedPaymentError) {
+    return {
+      code: err instanceof DuplicateBlockError ? "DUPLICATE_BLOCK" : "WALLET_BUSY",
+      earlierTxHash: err.blockHash,
+      retryable: true,
+      hint: "Nothing was sent for this call. The hash belongs to an earlier payment.",
+    };
+  }
   if (!(err instanceof Nano402Error)) return {};
   const details = err.details as { hash?: string; proof?: { hash?: string } } | undefined;
   const txHash = details?.proof?.hash ?? details?.hash;
@@ -175,7 +218,9 @@ function paymentErrorDetails(err: unknown): Record<string, unknown> {
     hint:
       err.code === "PAYMENT_REJECTED"
         ? "This payment was made but will not be accepted. Repeating the call makes a new payment."
-        : "Repeat the same call to continue with this payment; it does not pay again.",
+        : err.code === "PAYMENT_UNKNOWN" && (err.details as { givenUp?: boolean }).givenUp
+          ? "The invoice is too old for this payment to be used. Repeating the call makes a new payment."
+          : "Repeat the same call to continue with this payment; it does not pay again.",
   };
 }
 
@@ -189,25 +234,30 @@ export class AgentWalletMcpServer {
   /** Paid but not yet used, by tool. The next call of the same tool and URL uses them first. */
   private readonly pendingPayments = new Map<string, PendingPayment[]>();
   private readonly nowSeconds: () => number;
+  private sendQueue: Promise<unknown> = Promise.resolve();
 
   constructor(options: AgentWalletMcpOptions) {
     this.signer = options.signer;
     this.policy = options.policy;
     this.network = options.network ?? "nano:mainnet";
     this.customFetch = options.fetchImpl;
-    this.timeoutMs = options.timeoutMs ?? 20_000;
+    this.timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS;
     this.maxRetryDelayMs = options.maxRetryDelayMs;
     this.nowSeconds = options.nowSeconds ?? (() => Math.floor(Date.now() / 1000));
 
     // Continue where an earlier process stopped: its payments still count, a repeated request
     // gets the same block, and proofs that were paid for but not used are used first.
-    const saved = this.policy.signedPayments();
+    const saved = this.policy
+      .signedPayments()
+      .sort((a, b) => (a.signedAtMs ?? a.timestampMs) - (b.signedAtMs ?? b.timestampMs));
     this.signer.restorePayments(
-      saved.map(({ block, status, paymentKey }) => ({
+      saved.map(({ block, status, paymentKey, unconfirmed, invoice }) => ({
         block: block!,
         outcome:
           status === "committed" ? "accepted" : status === "refused" ? "refused" : "unknown",
         paymentKey,
+        unconfirmed,
+        payBefore: invoice?.accepted.extra?.expiresAt,
       }))
     );
     for (const { unreported, invoice, tool, status, txHash, block, paymentKey } of saved) {
@@ -221,9 +271,9 @@ export class AgentWalletMcpServer {
     }
     this.signer.observer = {
       onOffer: (hash) => this.policy.noteOffer(hash),
-      onOutcome: (hash, outcome) => {
+      onOutcome: (hash, outcome, confirmed) => {
         try {
-          this.policy.settlePayment(hash, outcome);
+          this.policy.settlePayment(hash, outcome, confirmed);
         } catch {
           // Not written down, so it is still recorded as unknown, which counts just the same.
         }
@@ -242,6 +292,7 @@ export class AgentWalletMcpServer {
     try {
       sent = await this.signer.send(to, amountRaw, {
         paymentKey: purpose.paymentKey,
+        payBefore: purpose.invoice?.accepted.extra?.expiresAt,
         beforeBroadcast: ({ hash, block }) => reservation.attachBlock(hash, block, purpose),
       });
     } catch (err) {
@@ -250,7 +301,7 @@ export class AgentWalletMcpServer {
       throw err;
     }
     try {
-      reservation.commit(sent.hash);
+      reservation.commit(sent.hash, sent.confirmed !== false);
       return sent;
     } catch (err) {
       // The money is gone, so report success. The reservation stays open and keeps counting.
@@ -348,8 +399,16 @@ export class AgentWalletMcpServer {
       const timer = setTimeout(() => {
         req.destroy(new Error(`HTTP request timed out after ${this.timeoutMs}ms`));
       }, this.timeoutMs);
-      req.on("close", () => clearTimeout(timer));
+      req.on("close", () => {
+        clearTimeout(timer);
+        // Has no effect when there was an answer or another error.
+        setImmediate(() => reject(new Error("The server closed the connection without an answer")));
+      });
       req.on("error", reject);
+      req.on("upgrade", (res, socket) => {
+        socket.destroy();
+        reject(new Error(`The server tried to change the protocol (HTTP ${res.statusCode})`));
+      });
       if (bodyStr !== undefined) req.write(bodyStr);
       req.end();
     });
@@ -425,6 +484,10 @@ export class AgentWalletMcpServer {
     const href = url.toString();
     const method = init.method ?? "GET";
     const info: PaidInfo = {};
+    const invoiceOf = (open: PendingPayment | undefined) =>
+      open && this.policy.findUnreported(paymentKeyFor(open.accepted));
+    /** A payment was handed in and no clear answer came back, so the tool may have run. */
+    let handedIn = false;
 
     const signer: NanoPaymentSigner = {
       pay: async (requirements, resource) => {
@@ -481,19 +544,21 @@ export class AgentWalletMcpServer {
           ) {
             throw err;
           }
-          const expiry = requirements.extra?.expiresAt;
-          if (
-            err instanceof BroadcastRejectedError &&
-            typeof expiry === "number" &&
-            expiry + DEFAULT_LATE_PROOF_GRACE_SECONDS <= this.nowSeconds()
-          ) {
-            // No server takes this payment any more, so let the next call get a new invoice.
-            this.markReported(err.blockHash);
-            throw err;
-          }
           // Makes the client keep the invoice, so that a repeated call offers the same block.
           throw new Nano402Error("PAYMENT_UNKNOWN", err.message, { hash: err.blockHash });
         }
+      },
+      // The invoice has expired: find the payment, but do not offer its block again.
+      lookup: async (requirements, resource) => {
+        const proof = await this.signer.lookup(requirements, resource);
+        if (proof) {
+          Object.assign(info, {
+            amountRaw: requirements.amount,
+            payTo: requirements.payTo,
+            txHash: proof.hash,
+          });
+        }
+        return proof;
       },
     };
 
@@ -501,6 +566,8 @@ export class AgentWalletMcpServer {
     const saved = this.pendingPayments.get(toolLabel) ?? [];
     const reused = saved.filter((p) => p.url === href && p.method === method).slice(0, 1);
     this.keepPayments(toolLabel, saved.filter((p) => !reused.includes(p)));
+    // The earlier call paid, so it may have handed the payment in as well.
+    handedIn = reused[0]?.proof !== undefined;
 
     const client = new Nano402Client({
       signer,
@@ -509,8 +576,17 @@ export class AgentWalletMcpServer {
       maxRetryDelayMs: this.maxRetryDelayMs,
       nowSeconds: this.nowSeconds,
       pendingPayments: reused,
-      fetchImpl: (_input, requestInit) =>
-        this.request(url, requestInit ?? {}, pinned, newCompletionCheck?.()),
+      fetchImpl: async (_input, requestInit) => {
+        const paid = new Headers(requestInit?.headers).has("PAYMENT-SIGNATURE");
+        try {
+          const res = await this.request(url, requestInit ?? {}, pinned, newCompletionCheck?.());
+          if (paid && res.status >= 500) handedIn = true;
+          return res;
+        } catch (err) {
+          if (paid) handedIn = true;
+          throw err;
+        }
+      },
     });
     if (reused.length > 0) {
       info.amountRaw = reused[0].accepted.amount;
@@ -526,6 +602,29 @@ export class AgentWalletMcpServer {
         truncated: response.headers.has(TRUNCATED_HEADER),
         text: await response.text(),
       };
+    } catch (err) {
+      if (!(err instanceof Nano402Error)) throw err;
+      const { status, proof } = (err.details ?? {}) as {
+        status?: number;
+        proof?: { hash?: string };
+      };
+      if (err.code === "PAYMENT_REJECTED" && status === 409 && handedIn && proof?.hash) {
+        throw new ResultLostError(proof.hash);
+      }
+      if (err.code !== "PAYMENT_UNKNOWN") throw err;
+      const record = invoiceOf(client.pendingPayments[0]);
+      if (!record?.txHash) throw err;
+      const { extra, maxTimeoutSeconds } = record.invoice!.accepted;
+      const expiry =
+        extra?.expiresAt ??
+        Math.floor((record.signedAtMs ?? record.timestampMs) / 1000) + maxTimeoutSeconds;
+      const givenUp = expiry + DEFAULT_LATE_PROOF_GRACE_SECONDS <= this.nowSeconds();
+      if (givenUp) {
+        // No server takes this payment any more, so let the next call get a new invoice.
+        client.dropPendingPayment(href, method);
+        this.markReported(record.txHash);
+      }
+      throw new Nano402Error("PAYMENT_UNKNOWN", err.message, { hash: record.txHash, givenUp });
     } finally {
       const kept = client.pendingPayments;
       this.keepPayments(toolLabel, [...(this.pendingPayments.get(toolLabel) ?? []), ...kept]);
@@ -553,6 +652,57 @@ export class AgentWalletMcpServer {
     else this.pendingPayments.delete(toolLabel);
   }
 
+  private async handleSend(args: Record<string, unknown>): Promise<ReturnType<typeof toolText>> {
+    const to = typeof args.to === "string" ? args.to.trim() : "";
+    const amountXno = typeof args.amountXno === "string" ? args.amountXno.trim() : "";
+    const amountRaw = xnoToRaw(amountXno);
+    // An identical earlier call that did not end in success is most likely being repeated.
+    // Look at it first: it may have gone through, and then nothing new must be sent.
+    const paymentKey = `nano_send:${this.policy.assertRecipientAllowed(to)}:${amountRaw}`;
+    const earlier = this.policy.dryRun
+      ? undefined
+      : this.policy.findUnreported(paymentKey);
+    if (earlier) {
+      const sent = await this.signer.recallPayment(paymentKey);
+      if (sent) {
+        this.policy.settlePayment(sent.hash, "accepted", sent.confirmed !== false);
+        this.markReported(sent.hash);
+        return toolText({
+          sent: true,
+          repeated: true,
+          hash: sent.hash,
+          to,
+          amountXno: rawToXno(amountRaw),
+          ...confirmation(sent),
+          note: "This is an earlier identical payment whose success had not been reported yet: it went through, and nothing new was sent. Call nano_send again to pay a second time.",
+        });
+      }
+      this.closeEarlier(paymentKey);
+    }
+    const reservation = await this.policy.reserveSpend(amountRaw, {
+      to,
+      tool: "nano_send",
+    });
+    if (this.policy.dryRun) {
+      reservation.rollback();
+      return toolText({
+        dryRun: true,
+        wouldSendTo: to,
+        amountXno: rawToXno(amountRaw),
+      });
+    }
+    const sent = await this.pay(reservation, to, amountRaw, { paymentKey });
+    this.markReported(sent.hash);
+    return toolText({
+      sent: true,
+      hash: sent.hash,
+      to,
+      amountXno: rawToXno(amountRaw),
+      ...confirmation(sent),
+      ...(sent.warning ? { warning: sent.warning } : {}),
+    });
+  }
+
   private async handleToolCall(
     name: string,
     args: Record<string, unknown>
@@ -576,53 +726,11 @@ export class AgentWalletMcpServer {
           return toolText({ ...res, ...(await this.balanceInfo()) });
         }
 
-        case "nano_send": {
-          const to = typeof args.to === "string" ? args.to.trim() : "";
-          const amountXno = typeof args.amountXno === "string" ? args.amountXno.trim() : "";
-          const amountRaw = xnoToRaw(amountXno);
-          // An identical earlier call that did not end in success is most likely being repeated.
-          // Look at it first: it may have gone through, and then nothing new must be sent.
-          const paymentKey = `nano_send:${this.policy.assertRecipientAllowed(to)}:${amountRaw}`;
-          const earlier = this.policy.dryRun
-            ? undefined
-            : this.policy.findUnreported(paymentKey);
-          if (earlier) {
-            const sent = await this.signer.recallPayment(paymentKey);
-            if (sent) {
-              this.policy.settlePayment(sent.hash, "accepted");
-              this.markReported(sent.hash);
-              return toolText({
-                sent: true,
-                hash: sent.hash,
-                to,
-                amountXno: rawToXno(amountRaw),
-                note: "This is an earlier identical payment whose success had not been reported yet: it went through, and nothing new was sent. Call nano_send again to pay a second time.",
-              });
-            }
-            this.closeEarlier(paymentKey);
-          }
-          const reservation = await this.policy.reserveSpend(amountRaw, {
-            to,
-            tool: "nano_send",
-          });
-          if (this.policy.dryRun) {
-            reservation.rollback();
-            return toolText({
-              dryRun: true,
-              wouldSendTo: to,
-              amountXno: rawToXno(amountRaw),
-            });
-          }
-          const sent = await this.pay(reservation, to, amountRaw, { paymentKey });
-          this.markReported(sent.hash);
-          return toolText({
-            sent: true,
-            hash: sent.hash,
-            to,
-            amountXno: rawToXno(amountRaw),
-            ...(sent.warning ? { warning: sent.warning } : {}),
-          });
-        }
+        case "nano_send":
+          // One after the other, so that a repeated call always sees how the first one ended.
+          return await (this.sendQueue = this.sendQueue
+            .catch(() => {})
+            .then(() => this.handleSend(args))) as ReturnType<typeof toolText>;
 
         case "nano_fetch_402": {
           const url = typeof args.url === "string" ? args.url.trim() : "";

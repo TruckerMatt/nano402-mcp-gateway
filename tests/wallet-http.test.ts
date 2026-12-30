@@ -1,4 +1,5 @@
 import http from "node:http";
+import net from "node:net";
 import { mkdtempSync, rmSync } from "node:fs";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -9,6 +10,7 @@ import { xnoToRaw } from "../src/nano402/x402";
 import { createMcpPaywallServer } from "../src/paywall-server";
 import { AgentSpendPolicy } from "../src/policy";
 import { NanoAgentSigner } from "../src/signer";
+import { HttpMcpUpstream, UpstreamTimeoutError } from "../src/upstream";
 import { AgentWalletMcpServer, type AgentWalletMcpOptions } from "../src/wallet-mcp";
 import { account, AGENT_SEED, callTool, FakeNano, MERCHANT } from "./fake-nano";
 
@@ -40,7 +42,7 @@ async function makeGateway(nano: FakeNano, run: () => unknown) {
   const upstream: McpUpstream = {
     send: async (message) => {
       const id = message.id ?? null;
-      return { jsonrpc: "2.0", id, result: message.method === "tools/call" ? run() : {} };
+      return { jsonrpc: "2.0", id, result: message.method === "tools/call" ? await run() : {} };
     },
     close: async () => {},
   };
@@ -71,6 +73,70 @@ function tempLedger(): string {
   cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
   return join(dir, "spend.json");
 }
+
+describe("N1: tools that take longer than the wallet waits", () => {
+  it("waits longer than the gateway lets a tool run", () => {
+    const limit = (o: object) => (o as { timeoutMs: number }).timeoutMs;
+    const upstream = new HttpMcpUpstream({ url: "http://127.0.0.1:1/mcp" });
+    expect(limit(makeWallet(new FakeNano()).server)).toBeGreaterThanOrEqual(2 * limit(upstream));
+  });
+
+  it("does not pay again for a call that ran after the wallet had hung up", async () => {
+    const nano = new FakeNano();
+    let runs = 0;
+    const gateway = await makeGateway(nano, async () => {
+      runs++;
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      return { ok: true };
+    });
+    const { server } = makeWallet(nano, undefined, { timeoutMs: 120 });
+    const args = { mcpUrl: gateway.mcpUrl, toolName: "work" };
+    // The wallet hangs up, asks again with the same payment, and hears that it was used.
+    const res = await callTool(server, "nano_call_paid_mcp", args);
+    expect(res).toMatchObject({
+      isError: true,
+      code: "RESULT_LOST",
+      retryable: false,
+      txHash: nano.processed[0],
+    });
+    expect(res.error).toMatch(/most likely ran/);
+    expect(runs).toBe(1);
+    expect(nano.processed).toHaveLength(1);
+  });
+
+  it("treats a gateway timeout the same way", async () => {
+    const nano = new FakeNano();
+    const gateway = await makeGateway(nano, () => {
+      throw new UpstreamTimeoutError("too slow");
+    });
+    const { server } = makeWallet(nano);
+    const args = { mcpUrl: gateway.mcpUrl, toolName: "work" };
+    expect(await callTool(server, "nano_call_paid_mcp", args)).toMatchObject({ status: 504 });
+    expect(await callTool(server, "nano_call_paid_mcp", args)).toMatchObject({
+      code: "RESULT_LOST",
+    });
+    expect(nano.processed).toHaveLength(1);
+  });
+});
+
+describe("N4: servers that end the connection in an unusual way", () => {
+  it.each([
+    ["a protocol change", "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: x\r\n\r\n"],
+    ["no answer", ""],
+  ])("fails at once after %s", async (_name, reply) => {
+    const server = net.createServer((socket) => {
+      socket.on("error", () => {});
+      socket.once("data", () => (reply ? socket.write(reply) : socket.end()));
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    cleanups.push(() => new Promise((resolve) => server.close(resolve)));
+    const { port } = server.address() as AddressInfo;
+    const res = await callTool(makeWallet(new FakeNano()).server, "nano_fetch_402", {
+      url: `http://127.0.0.1:${port}/`,
+    });
+    expect(res.isError).toBe(true);
+  });
+});
 
 describe("G9: paid calls whose result did not arrive", () => {
   it("uses the same payment for the next call, also after a restart", async () => {

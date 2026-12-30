@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { lookup as dnsLookup } from "node:dns/promises";
 import { existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
-import { lockLedgerFile } from "./file-lock";
+import { assertLedgerLock, lockLedgerFile } from "./file-lock";
+import { DuplicateBlockError } from "./signer";
 import type { PendingPayment } from "./nano402/client";
 import type { NanoSignedStateBlock } from "./nano402/rpc";
 import {
@@ -30,6 +31,10 @@ export interface SpendRecord {
   txHash?: string;
   /** The signed block, so that only this block is ever broadcast again for this payment. */
   block?: NanoSignedStateBlock;
+  /** When the block was signed. It is offered for 24 hours, not longer. */
+  signedAtMs?: number;
+  /** Committed, but only one node says that it has the block. */
+  unconfirmed?: boolean;
   /** The request this payment belongs to. */
   paymentKey?: string;
   /** Set until the caller has been told that the payment succeeded, or can no longer use it. */
@@ -65,7 +70,7 @@ export interface SpendReservation {
    * the amount cannot be freed: whoever has the block can publish it.
    */
   attachBlock(txHash: string, block: NanoSignedStateBlock, purpose?: PaymentPurpose): void;
-  commit(txHash?: string): void;
+  commit(txHash?: string, confirmed?: boolean): void;
   /** Frees the amount if nothing was signed yet. Otherwise it stays counted. */
   rollback(): void;
 }
@@ -85,6 +90,8 @@ function isSpendRecord(e: unknown): e is SpendRecord {
     optionalString(r.host) &&
     optionalString(r.tool) &&
     optionalString(r.paymentKey) &&
+    (r.signedAtMs === undefined || Number.isFinite(r.signedAtMs)) &&
+    (r.unconfirmed === undefined || typeof r.unconfirmed === "boolean") &&
     (r.unreported === undefined || typeof r.unreported === "boolean") &&
     (r.invoice === undefined ||
       (typeof r.invoice === "object" &&
@@ -169,6 +176,8 @@ function isBlockedIpv6(ip: string, allowLocalhost: boolean): boolean {
     const ipStr = `${(v4 >>> 24) & 0xff}.${(v4 >>> 16) & 0xff}.${(v4 >>> 8) & 0xff}.${v4 & 0xff}`;
     return isBlockedIpv4(ipStr, allowLocalhost);
   }
+  // IPv4-translated (::ffff:0:0:0/96)
+  if (n >> 32n === 0xffff0000n) return true;
   // NAT64 (64:ff9b::/96 and 64:ff9b:1::/48)
   if (n >> 32n === 0x0064ff9b0000000000000000n) return true;
   if (n >> 80n === 0x0064ff9b0001n) return true;
@@ -182,6 +191,8 @@ function isBlockedIpv6(ip: string, allowLocalhost: boolean): boolean {
   if ((n >> 121n) === 0x7en) return true;
   // Link-local fe80::/10
   if ((n >> 118n) === 0x3fan) return true;
+  // Site-local fec0::/10 (deprecated, still routed in some private networks)
+  if ((n >> 118n) === 0x3fbn) return true;
   // Multicast ff00::/8
   if ((n >> 120n) === 0xffn) return true;
 
@@ -289,6 +300,7 @@ export class AgentSpendPolicy {
     if (!this.ledgerFile) return;
     const tmp = `${this.ledgerFile}.tmp-${process.pid}-${++this.seq}`;
     try {
+      assertLedgerLock(this.ledgerFile);
       writeFileSync(
         tmp,
         JSON.stringify({ version: 1, entries }, null, 2),
@@ -452,19 +464,28 @@ export class AgentSpendPolicy {
       return {
         id,
         amountRaw,
-        attachBlock: (txHash, block, purpose = {}) =>
+        attachBlock: (txHash, block, purpose = {}) => {
+          if (this.findByHash(txHash)) {
+            throw new DuplicateBlockError(
+              `Block ${txHash} already belongs to another payment. Nothing was sent. Try again later or use another amount.`,
+              txHash
+            );
+          }
           save({
             ...latest,
             ...purpose,
             timestampMs: this.nowMs(),
+            signedAtMs: this.nowMs(),
             txHash: txHash.toUpperCase(),
             block,
             unreported: true,
-          }),
-        commit: (txHash) =>
+          });
+        },
+        commit: (txHash, confirmed = true) =>
           save({
             ...latest,
             status: "committed",
+            unconfirmed: !confirmed || undefined,
             timestampMs: this.nowMs(),
             ...(txHash ? { txHash: txHash.toUpperCase() } : {}),
           }),
@@ -489,22 +510,37 @@ export class AgentSpendPolicy {
 
   /**
    * Call before a signed block is given to a node again: its amount then counts for another 24
-   * hours. Returns false when the block has left the window and must not be offered any more.
+   * hours. Returns false when the block was signed over 24 hours ago or has left the window, and
+   * must not be offered any more. So repeated attempts cannot keep it open for ever.
    */
   public noteOffer(txHash: string): boolean {
     const record = this.findByHash(txHash);
     if (!record) return false;
+    if ((record.signedAtMs ?? record.timestampMs) < this.nowMs() - DAY_MS) return false;
     this.update((records) => records.set(record.id, { ...record, timestampMs: this.nowMs() }));
     return true;
   }
 
   /** Records what became of a signed payment. No outcome frees its amount. */
-  public settlePayment(txHash: string, outcome: "accepted" | "refused" | "unknown"): void {
+  public settlePayment(
+    txHash: string,
+    outcome: "accepted" | "refused" | "unknown",
+    confirmed = true
+  ): void {
     const record = this.findByHash(txHash);
-    if (!record || record.status === "committed") return;
+    if (!record) return;
+    const wasMade = record.status === "committed";
+    // Only what a single node had claimed can turn out to be wrong.
+    if (wasMade && (!record.unconfirmed || (outcome === "accepted" && !confirmed))) return;
     const status = { accepted: "committed", refused: "refused", unknown: "pending" } as const;
     this.update((records) =>
-      records.set(record.id, { ...record, status: status[outcome], timestampMs: this.nowMs() })
+      records.set(record.id, {
+        ...record,
+        status: status[outcome],
+        unconfirmed: (outcome === "accepted" && !confirmed) || undefined,
+        // Learning something does not make it count longer; being made just now does.
+        timestampMs: outcome === "accepted" && !wasMade ? this.nowMs() : record.timestampMs,
+      })
     );
   }
 
@@ -527,15 +563,24 @@ export class AgentSpendPolicy {
    * Stops counting a signed payment. DANGEROUS: anyone who has the signed block, such as every
    * RPC node it was offered to, can still publish it, and the wallet then spends more than its
    * caps allow. Only for a person who knows that the block can no longer be confirmed.
+   * A payment that was made cannot be released. If only one node said so, `unconfirmed: true`
+   * releases it all the same.
    */
-  public forceReleasePayment(txHash: string, options: { force: true }): SpendRecord {
+  public forceReleasePayment(
+    txHash: string,
+    options: { force: true; unconfirmed?: boolean }
+  ): SpendRecord {
     if (options?.force !== true) {
       throw new Error("Releasing a signed payment can break the spend caps; it needs force: true");
     }
     const record = this.findByHash(txHash);
     if (!record) throw new Error(`No payment ${txHash} in the last 24 hours`);
-    if (record.status === "committed") {
-      throw new Error(`Payment ${txHash} was made and cannot be released`);
+    if (record.status === "committed" && !(record.unconfirmed && options.unconfirmed)) {
+      throw new Error(
+        `Payment ${txHash} was made and cannot be released${
+          record.unconfirmed ? ", unless you know that the only node that said so was wrong" : ""
+        }`
+      );
     }
     this.update((records) => records.delete(record.id));
     return record;
@@ -578,6 +623,7 @@ export class AgentSpendPolicy {
         host: e.host ?? null,
         tool: e.tool ?? null,
         txHash: e.txHash ?? null,
+        ...(e.unconfirmed ? { confirmed: false } : {}),
       })),
     };
   }
