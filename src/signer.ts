@@ -41,6 +41,7 @@ const MAX_REMEMBERED = 1000;
 const MAX_ANCESTORS = 100;
 /** Once one node has answered, how long the others are waited for. */
 const SECOND_ANSWER_MS = 3000;
+const COMPETES = "a node claims to have it, but another block of this wallet has its place";
 
 /** The block was sent out, but it is not known whether the network has it. Do not pay again. */
 export class AmbiguousBroadcastError extends Error {
@@ -639,7 +640,11 @@ export class NanoAgentSigner implements NanoPaymentSigner {
           continue;
         }
         // A block that competes with one of our accepted ones leads nowhere.
-        if (place === "taken" && newest === this.head) continue;
+        if (newest === this.head && place !== "open") {
+          if (place === "taken") continue;
+          const ours = await this.placeOfHead(state);
+          if (ours === "taken" || (ours !== "included" && this.offered.has(state.frontier))) continue;
+        }
       }
       newest = state;
       if (this.offered.has(state.frontier)) {
@@ -746,7 +751,7 @@ export class NanoAgentSigner implements NanoPaymentSigner {
     if (!entry) return;
     if (outcome === "accepted") {
       this.offered.delete(hash);
-      this.accept(entry, entry.isSend, confirmed);
+      confirmed = this.accept(entry, entry.isSend, confirmed);
     } else {
       entry.outcome = outcome;
       entry.reason = reason;
@@ -754,12 +759,25 @@ export class NanoAgentSigner implements NanoPaymentSigner {
     if (entry.isSend) this.observer?.onOutcome?.(hash, outcome, confirmed);
   }
 
-  private accept(sent: SentBlock, isSend: boolean, confirmed: boolean): void {
+  /** Returns whether the block is confirmed by itself or by the blocks after it. */
+  private accept(sent: SentBlock, isSend: boolean, confirmed: boolean): boolean {
     const { hash, block: accepted } = sent;
     const previous = accepted.previous.toUpperCase();
     // An earlier payment that turns out to be made must not set our position back.
-    if (hash === this.head?.frontier) return confirmed ? this.confirmAll() : undefined;
-    if (this.head && previous !== this.head.frontier && this.passedFrontiers.has(previous)) return;
+    if (hash === this.head?.frontier) {
+      if (confirmed) this.confirmAll();
+      return confirmed;
+    }
+    if (
+      this.head &&
+      previous !== this.head.frontier &&
+      (this.passedFrontiers.has(hash) || this.passedFrontiers.has(previous))
+    ) {
+      if (confirmed || this.unconfirmed.length === 0) return true;
+      const next = this.unconfirmed.findIndex((u) => u.block.previous.toUpperCase() === hash);
+      this.unconfirmed.splice(Math.max(next, 0), 0, { hash, block: accepted, isSend });
+      return false;
+    }
     if (previous !== ZERO_HASH) this.passedFrontiers.add(previous);
     if (this.passedFrontiers.size > MAX_REMEMBERED) {
       this.passedFrontiers.delete(this.passedFrontiers.values().next().value!);
@@ -774,6 +792,7 @@ export class NanoAgentSigner implements NanoPaymentSigner {
     this.lastAccepted = { hash, block: accepted };
     if (confirmed) this.confirmAll();
     else this.unconfirmed = [...this.unconfirmed, { hash, block: accepted, isSend }].slice(-MAX_REMEMBERED);
+    return confirmed;
   }
 
   /** Two nodes have the newest block, and with it everything before it. */
@@ -966,9 +985,32 @@ export class NanoAgentSigner implements NanoPaymentSigner {
       const work = await this.getWork(entry.block.previous).catch(() => entry.block.work);
       entry.block = { ...entry.block, work };
     }
-    const result = await this.broadcast(entry.block, hash);
+    let result = await this.broadcast(entry.block, hash);
+    if (result.outcome === "accepted" && (await this.competes(entry))) {
+      result = { outcome: "refused", reason: COMPETES, confirmed: false };
+    }
     this.setOutcome(hash, result.outcome, result.reason, result.confirmed);
     return result;
+  }
+
+  /**
+   * Whether a block is neither part of our chain nor built on it. Only one of the two chains can
+   * be real, so a node that claims to have both is not believed.
+   */
+  private async competes({ hash, block: b }: SentBlock): Promise<boolean> {
+    const { head } = this;
+    const previous = b.previous.toUpperCase();
+    if (!head || hash === head.frontier || previous === head.frontier) return false;
+    if ((await this.placeOf({ hash, previous }, head)) === "included") {
+      this.passedFrontiers.add(hash);
+      return false;
+    }
+    return (await this.placeOfHead({ frontier: hash, previous })) !== "included";
+  }
+
+  private placeOfHead(state: { frontier: string; previous: string }): Promise<Place> {
+    const { frontier, previous } = this.head!;
+    return this.placeOf({ hash: frontier, previous }, state);
   }
 
   private isTooLate(entry: OfferedBlock): boolean {
@@ -979,6 +1021,10 @@ export class NanoAgentSigner implements NanoPaymentSigner {
   private async findOffered(entry: OfferedBlock): Promise<Place> {
     const { yes } = await this.poll((url) => this.nodeHas(url, entry.hash));
     if (yes > 0) {
+      if (await this.competes(entry)) {
+        this.setOutcome(entry.hash, "refused", COMPETES);
+        return "undecided";
+      }
       this.setOutcome(entry.hash, "accepted", "", yes >= 2);
       return "included";
     }
@@ -990,7 +1036,10 @@ export class NanoAgentSigner implements NanoPaymentSigner {
     for (let before; (before = this.offered.get(first.block.previous.toUpperCase())); ) first = before;
     const place = await this.placeOf({ hash: first.hash, previous: first.block.previous }, state);
     if (first !== entry) return place === "open" ? "orphaned" : place === "taken" ? place : "undecided";
-    if (place === "included") this.setOutcome(entry.hash, "accepted", "");
+    if (place === "included") {
+      if (this.head && state.frontier !== entry.hash) this.passedFrontiers.add(entry.hash);
+      this.setOutcome(entry.hash, "accepted", "");
+    }
     return place;
   }
 
@@ -1006,7 +1055,7 @@ export class NanoAgentSigner implements NanoPaymentSigner {
       const result = tooLate ? undefined : await this.offerAgain(hash);
       if (result === null || (result && result.outcome !== "unknown")) continue;
       const place = await this.findOffered(entry);
-      if (place === "included") continue;
+      if (place === "included" || entry.outcome !== "unknown") continue;
       if (place === "taken" || place === "orphaned" || (place === "open" && tooLate)) {
         // It cannot be paid any more, or nobody wants it any more. Its amount keeps counting.
         const reason = {
@@ -1060,8 +1109,17 @@ export class NanoAgentSigner implements NanoPaymentSigner {
   public recallPayment(paymentKey: string): Promise<SentBlock | null> {
     return this.withTxMutex(async () => {
       const sent = this.payments.get(paymentKey);
-      const entry = sent && this.offered.get(sent.hash);
-      if (!sent || !entry) return sent ? this.withConfirmation(sent) : null;
+      if (!sent) return null;
+      try {
+        // Otherwise our own chain could be a false one, and the payment have its place after all.
+        await this.checkUnconfirmed();
+      } catch (err) {
+        if (this.offered.has(sent.hash)) {
+          throw this.ambiguous(sent.hash, err instanceof Error ? err.message : String(err));
+        }
+      }
+      const entry = this.offered.get(sent.hash);
+      if (!entry) return this.withConfirmation(sent);
       let result: Awaited<ReturnType<typeof this.offerAgain>>;
       let place: Place;
       try {

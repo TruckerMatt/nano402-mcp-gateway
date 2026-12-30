@@ -207,6 +207,34 @@ describe("N3: one node's word", () => {
     expect(nano.balance(AGENT)).toBe(START - xnoToRaw("0.75"));
   });
 
+  it("does not believe a node that has two blocks at the same position", async () => {
+    const nano = opened();
+    const t = setup(ONE, { a: nano });
+    nano.before = (body) => (body.action === "process" ? { error: "Bad signature" } : undefined);
+    const refused = await t.send("0.5");
+    nano.before = () => undefined;
+    const made = await t.send("0.25");
+    expect(made).toMatchObject({ sent: true });
+    // Now the node claims to have the first one as well.
+    nano.before = (body) => {
+      if (body.block && computeStateBlockHash(body.block) === refused.txHash) {
+        return { hash: refused.txHash };
+      }
+      return body.action === "block_info" && body.hash === refused.txHash
+        ? { contents: nano.offered.get(refused.txHash) }
+        : undefined;
+    };
+    const again = await t.send("0.5");
+    expect(again).toMatchObject({ isError: true, txHash: refused.txHash });
+    expect(nano.processed).toEqual([made.hash]);
+    // Once the node admits that it does not, the payment is made anew.
+    nano.before = () => undefined;
+    const third = await t.send("0.5");
+    expect(third).toMatchObject({ sent: true });
+    expect(third.hash).not.toBe(refused.txHash);
+    expect(nano.processed).toEqual([made.hash, third.hash]);
+  });
+
   it("releases an unconfirmed payment only when asked to do exactly that", async () => {
     const t = setup(ONE, { a: opened() });
     const { hash } = await t.send("0.5");
@@ -372,7 +400,11 @@ describe("random faults", () => {
       return ((t ^ (t >>> 14)) >>> 0) / 2 ** 32;
     };
   }
-  const SEEDS = Array.from({ length: Number(process.env.FUZZ_SEEDS ?? 6) }, (_, i) => i + 1);
+  // Set FUZZ_SEEDS for a longer run. The listed seeds once found a mistake.
+  const { FUZZ_SEEDS } = process.env;
+  const SEEDS = FUZZ_SEEDS
+    ? Array.from({ length: Number(FUZZ_SEEDS) }, (_, i) => i + 1)
+    : [1, 2, 3, 4, 32, 204, 614, 908];
 
   it.each([ONE, TWO, `${TWO},http://c.test`])("keeps the promises with %s", async (rpcUrl) => {
     for (const seed of SEEDS) {
