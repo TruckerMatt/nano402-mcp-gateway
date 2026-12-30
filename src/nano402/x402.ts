@@ -1,5 +1,13 @@
-import { computeStateBlockHash, nanoAddressToPublicKey } from "./blake2b";
-import type { NanoRpcClient, NanoSignedStateBlock } from "./rpc";
+import {
+  bytesToHex,
+  computeStateBlockHash,
+  nanoAddressToPublicKey,
+} from "./blake2b";
+import type {
+  BlockInfoResult,
+  NanoRpcClient,
+  NanoSignedStateBlock,
+} from "./rpc";
 
 export const RAW_PER_XNO = 10n ** 30n;
 export const X402_VERSION = 2 as const;
@@ -79,6 +87,13 @@ export interface VerifyPaymentOptions {
   /** Defaults to true whenever minBlockTimestamp or maxBlockAgeSeconds is specified. */
   strictTimestamp?: boolean;
   nowSeconds?: () => number;
+  /**
+   * False = never broadcast proof.block, only look its hash up. Used for proofs that arrive
+   * after the challenge expired, where broadcasting would move money for nothing.
+   */
+  broadcast?: boolean;
+  /** Reject blocks first seen after this unix time (plus clockSkewSeconds). */
+  maxBlockTimestamp?: number;
 }
 
 export type VerifyPaymentErrorCode =
@@ -92,6 +107,9 @@ export type VerifyPaymentErrorCode =
   | "AMOUNT_MISMATCH"
   | "NOT_CONFIRMED"
   | "BLOCK_TOO_OLD"
+  | "BLOCK_TOO_NEW"
+  | "CHALLENGE_EXPIRED"
+  | "AMOUNT_UNVERIFIABLE"
   | "TIMESTAMP_MISSING"
   | "TIMESTAMP_INVALID";
 
@@ -111,12 +129,22 @@ const UINT128_MAX = (1n << 128n) - 1n;
 const BLOCK_HASH_RE = /^[0-9a-fA-F]{64}$/;
 const SIGNATURE_RE = /^[0-9a-fA-F]{128}$/;
 const WORK_RE = /^[0-9a-fA-F]{16}$/;
-const ALREADY_EXISTS_RE = /old block|already exists|already known/i;
+const BLOCK_NOT_FOUND_RE = /block not found/i;
+const ZERO_HASH_RE = /^0{64}$/;
+/** 39 integer digits (2^128 raw) + "." + 30 decimals, with slack for leading zeros. */
+const MAX_XNO_STRING_LENGTH = 80;
+const MAX_RAW_STRING_LENGTH = 39;
 
 const MIN_POLL_INTERVAL_MS = 50;
 const DEFAULT_MAX_POLL_ATTEMPTS = 20;
 
 export function xnoToRaw(xno: string): bigint {
+  // Cap the length before any regex or BigInt work: parsing cost grows quadratically.
+  if (typeof xno !== "string" || xno.length > MAX_XNO_STRING_LENGTH) {
+    throw new Error(
+      `Invalid XNO amount: expected a decimal string of at most ${MAX_XNO_STRING_LENGTH} characters`
+    );
+  }
   const trimmed = xno.trim();
   if (!XNO_DECIMAL_RE.test(trimmed)) {
     throw new Error(
@@ -125,7 +153,11 @@ export function xnoToRaw(xno: string): bigint {
   }
   const [whole, frac = ""] = trimmed.split(".");
   const padded = frac.padEnd(30, "0");
-  return BigInt(whole) * RAW_PER_XNO + BigInt(padded);
+  const raw = BigInt(whole) * RAW_PER_XNO + BigInt(padded);
+  if (raw > UINT128_MAX) {
+    throw new Error("Invalid XNO amount: exceeds the 128-bit raw limit");
+  }
+  return raw;
 }
 
 export function rawToXno(raw: bigint | string): string {
@@ -134,6 +166,9 @@ export function rawToXno(raw: bigint | string): string {
     value = raw;
   } else {
     const trimmed = raw.trim();
+    if (trimmed.length > MAX_RAW_STRING_LENGTH) {
+      throw new Error("Invalid raw amount: too many digits");
+    }
     if (!UNSIGNED_INT_RE.test(trimmed)) {
       throw new Error(`Invalid raw amount "${raw}": expected non-negative integer`);
     }
@@ -356,7 +391,10 @@ export function buildPaymentRequired(
   if (typeof opts.amountRaw === "bigint") {
     amountBigInt = opts.amountRaw;
   } else {
-    if (!UNSIGNED_INT_RE.test(opts.amountRaw)) {
+    if (
+      opts.amountRaw.length > MAX_RAW_STRING_LENGTH ||
+      !UNSIGNED_INT_RE.test(opts.amountRaw)
+    ) {
       throw new Error(
         `Invalid amountRaw "${opts.amountRaw}": expected positive base-10 integer string`
       );
@@ -426,22 +464,115 @@ export function isWellFormedSignedBlock(
   );
 }
 
-function blockContentsMatch(
-  submitted: NanoSignedStateBlock,
-  ledgerContents?: Partial<NanoSignedStateBlock>
-): boolean {
-  if (!ledgerContents) return false;
-  if (!ledgerContents.account || !ledgerContents.representative) return false;
-  return (
-    normalizeNanoAddress(ledgerContents.account) ===
-      normalizeNanoAddress(submitted.account) &&
-    normalizeNanoAddress(ledgerContents.representative) ===
-      normalizeNanoAddress(submitted.representative) &&
-    ledgerContents.previous?.toUpperCase() === submitted.previous.toUpperCase() &&
-    ledgerContents.balance === submitted.balance &&
-    ledgerContents.link?.toUpperCase() === submitted.link.toUpperCase() &&
-    ledgerContents.signature?.toUpperCase() === submitted.signature.toUpperCase()
-  );
+/** Upper-case hex public key of an address (nano_ or xrb_), or null when it is invalid. */
+export function nanoAddressToKeyHex(address: string): string | null {
+  const key = nanoAddressToPublicKey(address);
+  return key ? bytesToHex(key, true) : null;
+}
+
+export interface VerifiedStateBlock {
+  hash: string;
+  account: string;
+  accountKey: string;
+  previous: string;
+  representative: string;
+  balance: bigint;
+  /** Upper-case hex link (destination public key of a send, source hash of a receive). */
+  link: string;
+}
+
+/**
+ * Recomputes the hash of the state block a node returned for `expectedHash` and returns only
+ * hash-covered fields. Everything else in block_info (amount, subtype, link_as_account,
+ * confirmed, local_timestamp) is an unproven claim by the node.
+ */
+export function verifyStateBlockContents(
+  expectedHash: string,
+  info: BlockInfoResult
+): { ok: true; block: VerifiedStateBlock } | { ok: false; legacy: boolean; error: string } {
+  const contents = info.contents as Record<string, unknown> | undefined;
+  if (!contents || typeof contents !== "object") {
+    return { ok: false, legacy: false, error: "Node did not return the block contents" };
+  }
+  if (contents.type !== "state") {
+    return {
+      ok: false,
+      legacy: typeof contents.type === "string",
+      error: "Block is not a state block",
+    };
+  }
+  const { account, previous, representative, balance, link } = contents;
+  if (
+    typeof account !== "string" ||
+    typeof previous !== "string" ||
+    typeof representative !== "string" ||
+    typeof balance !== "string" ||
+    balance.length > MAX_RAW_STRING_LENGTH ||
+    typeof link !== "string" ||
+    !isValidBlockHash(link)
+  ) {
+    return { ok: false, legacy: false, error: "Node returned malformed block contents" };
+  }
+  const hash = computeStateBlockHash({ account, previous, representative, balance, link });
+  const accountKey = nanoAddressToKeyHex(account);
+  if (!hash || !accountKey || hash !== expectedHash.toUpperCase()) {
+    return {
+      ok: false,
+      legacy: false,
+      error: "Node returned contents that do not match the block hash",
+    };
+  }
+  return {
+    ok: true,
+    block: {
+      hash,
+      account: normalizeNanoAddress(account),
+      accountKey,
+      previous: previous.toUpperCase(),
+      representative: normalizeNanoAddress(representative),
+      balance: BigInt(balance),
+      link: link.toUpperCase(),
+    },
+  };
+}
+
+/** Amount sent by a verified block, proven by the hash-verified block before it. */
+async function proveSentAmount(
+  rpc: NanoRpcClient,
+  block: { accountKey: string; previous: string; balance: bigint }
+): Promise<
+  | { ok: true; amount: bigint }
+  | { ok: false; code: VerifyPaymentErrorCode; error: string }
+> {
+  if (ZERO_HASH_RE.test(block.previous)) {
+    return { ok: false, code: "WRONG_SUBTYPE", error: "Block is not a send (it opens an account)" };
+  }
+  const info = await rpc.blockInfo(block.previous);
+  if (info.error) {
+    return {
+      ok: false,
+      code: "RPC_ERROR",
+      error: `Could not load the payer's previous block: ${info.error}`,
+    };
+  }
+  const previous = verifyStateBlockContents(block.previous, info);
+  if (!previous.ok) {
+    return previous.legacy
+      ? {
+          ok: false,
+          code: "AMOUNT_UNVERIFIABLE",
+          error:
+            "The payer's previous block is a legacy block, so the amount cannot be verified. Send from an account whose latest block is a state block.",
+        }
+      : { ok: false, code: "RPC_ERROR", error: previous.error };
+  }
+  if (previous.block.accountKey !== block.accountKey) {
+    return { ok: false, code: "BLOCK_MISMATCH", error: "Previous block belongs to another account" };
+  }
+  if (previous.block.balance <= block.balance) {
+    return { ok: false, code: "WRONG_SUBTYPE", error: "Block is not a send" };
+  }
+  return { ok: true, amount: previous.block.balance - block.balance };
 }
 
 function sleep(ms: number): Promise<void> {
@@ -491,39 +622,84 @@ export async function verifyAndSettleNanoPayment(
     };
   }
 
+  const payToKey = nanoAddressToKeyHex(opts.expectedPayTo);
+  if (!payToKey) {
+    return {
+      valid: false,
+      code: "DESTINATION_MISMATCH",
+      error: "Merchant address is invalid",
+    };
+  }
+
+  const checkAmount = (amount: bigint): VerifyPaymentResult | null => {
+    if (opts.exactAmount) {
+      return amount === opts.expectedRawAmount
+        ? null
+        : {
+            valid: false,
+            code: "AMOUNT_MISMATCH",
+            error: `Exact raw amount mismatch: received ${amount.toString()}, expected ${opts.expectedRawAmount.toString()}`,
+          };
+    }
+    return amount >= opts.expectedRawAmount
+      ? null
+      : {
+          valid: false,
+          code: "INSUFFICIENT_AMOUNT",
+          error: `Insufficient raw amount: received ${amount.toString()}, required ${opts.expectedRawAmount.toString()}`,
+        };
+  };
+  const destinationMismatch: VerifyPaymentResult = {
+    valid: false,
+    code: "DESTINATION_MISMATCH",
+    error: "Payment destination does not match merchant address",
+  };
+
   let resolvedHash: string;
-  let verifyContentIntegrity = false;
+  let provenAmount: bigint | null = null;
+  let broadcastError: { error: string; definitive: boolean } | null = null;
 
   if (hasBlock) {
-    const proc = await rpc.process(proof.block!, "send");
-    if (proc.hash && isValidBlockHash(proc.hash)) {
-      resolvedHash = proc.hash.toUpperCase();
-      if (hasHash && proof.hash!.toUpperCase() !== resolvedHash) {
-        return {
-          valid: false,
-          code: "BLOCK_MISMATCH",
-          error: "Provided block hash does not match processed block hash",
-        };
-      }
-    } else if (proc.error && ALREADY_EXISTS_RE.test(proc.error)) {
-      const fallbackHash = hasHash
-        ? proof.hash!.toUpperCase()
-        : computeStateBlockHash(proof.block!);
-      if (!fallbackHash) {
-        return {
-          valid: false,
-          code: "BROADCAST_FAILED",
-          error: proc.error,
-        };
-      }
-      resolvedHash = fallbackHash;
-      verifyContentIntegrity = true;
-    } else {
+    const block = proof.block!;
+    const localHash = computeStateBlockHash(block);
+    const accountKey = nanoAddressToKeyHex(block.account);
+    if (!localHash || !accountKey) {
       return {
         valid: false,
-        code: "BROADCAST_FAILED",
-        error: proc.error ?? "Block broadcast failed",
+        code: "INVALID_PROOF",
+        error: "Malformed Nano signed state block",
       };
+    }
+    if (hasHash && proof.hash!.toUpperCase() !== localHash) {
+      return {
+        valid: false,
+        code: "BLOCK_MISMATCH",
+        error: "Provided block hash does not match the signed block",
+      };
+    }
+    resolvedHash = localHash;
+
+    // Check destination and amount BEFORE broadcasting, so a wrong payment never moves money.
+    if (block.link.toUpperCase() !== payToKey) return destinationMismatch;
+    const proven = await proveSentAmount(rpc, {
+      accountKey,
+      previous: block.previous.toUpperCase(),
+      balance: BigInt(block.balance),
+    });
+    if (!proven.ok) return { valid: false, code: proven.code, error: proven.error };
+    const amountError = checkAmount(proven.amount);
+    if (amountError) return amountError;
+    provenAmount = proven.amount;
+
+    if (opts.broadcast !== false) {
+      const proc = await rpc.process(block, "send");
+      if (proc.hash?.toUpperCase() !== localHash) {
+        // "Old block", a timeout, a 5xx or garbage all mean UNKNOWN: look our own hash up below.
+        broadcastError = {
+          error: proc.error ?? "Node returned an unexpected block hash",
+          definitive: proc.rejected === true,
+        };
+      }
     }
   } else {
     resolvedHash = proof.hash!.toUpperCase();
@@ -541,14 +717,30 @@ export async function verifyAndSettleNanoPayment(
   );
   const deadline = Date.now() + confirmTimeoutMs;
 
+  const lookupFailed = (error: string): VerifyPaymentResult => {
+    if (broadcastError?.definitive) {
+      return { valid: false, code: "BROADCAST_FAILED", error: broadcastError.error };
+    }
+    if (broadcastError) {
+      return {
+        valid: false,
+        code: "RPC_ERROR",
+        error: `Broadcast result unknown (${broadcastError.error}). Do not pay again; resubmit the same proof.`,
+      };
+    }
+    return { valid: false, code: "RPC_ERROR", error };
+  };
+
+  // Right after our own broadcast a node may not list the block yet: keep polling for it.
+  const stillPropagating = (error: string | undefined): boolean =>
+    hasBlock &&
+    requireConfirmed &&
+    opts.broadcast !== false &&
+    broadcastError?.definitive !== true &&
+    isBlockNotFoundError(error);
+
   let info = await rpc.blockInfo(resolvedHash);
-  if (info.error) {
-    return {
-      valid: false,
-      code: "RPC_ERROR",
-      error: info.error,
-    };
-  }
+  if (info.error && !stillPropagating(info.error)) return lookupFailed(info.error);
 
   let isConfirmed = info.confirmed === true || info.confirmed === "true";
   let attempts = 0;
@@ -564,25 +756,23 @@ export async function verifyAndSettleNanoPayment(
     await sleep(Math.min(confirmPollIntervalMs, remaining));
     attempts += 1;
     info = await rpc.blockInfo(resolvedHash);
-    if (info.error) {
-      return {
-        valid: false,
-        code: "RPC_ERROR",
-        error: info.error,
-      };
-    }
+    if (info.error && !stillPropagating(info.error)) return lookupFailed(info.error);
     isConfirmed = info.confirmed === true || info.confirmed === "true";
   }
+  if (info.error) return lookupFailed(info.error);
 
-  if (verifyContentIntegrity && !blockContentsMatch(proof.block!, info.contents)) {
-    return {
-      valid: false,
-      code: "BLOCK_MISMATCH",
-      error: "Existing ledger block contents do not match submitted block",
-    };
+  const ledgerBlock = verifyStateBlockContents(resolvedHash, info);
+  if (!ledgerBlock.ok) {
+    return ledgerBlock.legacy
+      ? {
+          valid: false,
+          code: "AMOUNT_UNVERIFIABLE",
+          error: "Legacy blocks are not accepted as payment; send a state block",
+        }
+      : { valid: false, code: "RPC_ERROR", error: ledgerBlock.error };
   }
 
-  if (info.subtype !== "send") {
+  if (info.subtype !== undefined && info.subtype !== "send") {
     return {
       valid: false,
       code: "WRONG_SUBTYPE",
@@ -590,46 +780,15 @@ export async function verifyAndSettleNanoPayment(
     };
   }
 
-  const dest = info.contents?.link_as_account;
-  if (!dest || !isValidNanoAddress(dest)) {
-    return {
-      valid: false,
-      code: "DESTINATION_MISMATCH",
-      error: "Block is missing valid link_as_account destination",
-    };
-  }
+  // Destination comes from the hash-covered link, never from the node's link_as_account.
+  if (ledgerBlock.block.link !== payToKey) return destinationMismatch;
 
-  if (normalizeNanoAddress(dest) !== normalizeNanoAddress(opts.expectedPayTo)) {
-    return {
-      valid: false,
-      code: "DESTINATION_MISMATCH",
-      error: "Payment destination does not match merchant address",
-    };
-  }
-
-  if (!info.amount || !UNSIGNED_INT_RE.test(info.amount)) {
-    return {
-      valid: false,
-      code: "INSUFFICIENT_AMOUNT",
-      error: "Block info is missing valid raw amount",
-    };
-  }
-
-  const amountBigInt = BigInt(info.amount);
-  if (opts.exactAmount) {
-    if (amountBigInt !== opts.expectedRawAmount) {
-      return {
-        valid: false,
-        code: "AMOUNT_MISMATCH",
-        error: `Exact raw amount mismatch: received ${info.amount}, expected ${opts.expectedRawAmount.toString()}`,
-      };
-    }
-  } else if (amountBigInt < opts.expectedRawAmount) {
-    return {
-      valid: false,
-      code: "INSUFFICIENT_AMOUNT",
-      error: `Insufficient raw amount: received ${info.amount}, required ${opts.expectedRawAmount.toString()}`,
-    };
+  if (provenAmount === null) {
+    const proven = await proveSentAmount(rpc, ledgerBlock.block);
+    if (!proven.ok) return { valid: false, code: proven.code, error: proven.error };
+    const amountError = checkAmount(proven.amount);
+    if (amountError) return amountError;
+    provenAmount = proven.amount;
   }
 
   if (requireConfirmed && !isConfirmed) {
@@ -642,7 +801,9 @@ export async function verifyAndSettleNanoPayment(
 
   // Block recency checks — default strictTimestamp to true whenever recency constraints are active.
   const hasRecencyConstraint =
-    opts.minBlockTimestamp !== undefined || opts.maxBlockAgeSeconds !== undefined;
+    opts.minBlockTimestamp !== undefined ||
+    opts.maxBlockAgeSeconds !== undefined ||
+    opts.maxBlockTimestamp !== undefined;
   const strictTimestamp = opts.strictTimestamp ?? hasRecencyConstraint;
 
   if (hasRecencyConstraint || strictTimestamp) {
@@ -682,6 +843,17 @@ export async function verifyAndSettleNanoPayment(
         };
       }
 
+      if (
+        opts.maxBlockTimestamp !== undefined &&
+        parsedTs > opts.maxBlockTimestamp + clockSkewSeconds
+      ) {
+        return {
+          valid: false,
+          code: "BLOCK_TOO_NEW",
+          error: "Payment was made after the challenge expired",
+        };
+      }
+
       if (opts.maxBlockAgeSeconds !== undefined && nowSec - parsedTs > opts.maxBlockAgeSeconds) {
         return {
           valid: false,
@@ -692,14 +864,16 @@ export async function verifyAndSettleNanoPayment(
     }
   }
 
-  const payerRaw = info.block_account ?? info.contents?.account ?? "";
-  const payer = payerRaw ? normalizeNanoAddress(payerRaw) : undefined;
-
   return {
     valid: true,
     hash: resolvedHash,
-    payer,
-    amountRaw: info.amount,
+    payer: ledgerBlock.block.account,
+    amountRaw: provenAmount.toString(),
     confirmed: isConfirmed,
   };
+}
+
+/** True when an RPC error means "no node knows this block", as opposed to an outage. */
+export function isBlockNotFoundError(error: string | undefined): boolean {
+  return error !== undefined && BLOCK_NOT_FOUND_RE.test(error);
 }

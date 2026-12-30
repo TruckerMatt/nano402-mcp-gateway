@@ -5,6 +5,14 @@ const ALARM_INTERVAL_MS = 15 * 60 * 1000;
 const DEFAULT_BLOCK_TTL_SECONDS = 24 * 3600;
 const USED_CHALLENGE_SKEW_BUFFER_SECONDS = 120;
 const DO_DELETE_BATCH_SIZE = 128;
+/** Alarm pruning reads the ledger in pages, so memory stays bounded however large it grows. */
+const PRUNE_PAGE_SIZE = 128;
+const PRUNE_MAX_PAGES_PER_ALARM = 40;
+const PRUNE_CONTINUE_DELAY_MS = 1000;
+const PRUNE_CURSOR_KEY = "prune:cursor";
+const PRUNE_PREFIXES = ["challenge:", "used_chal:", "block:"];
+/** How often one payment may be used again after the paid handler failed. */
+const MAX_REDEMPTION_RESUMES = 5;
 
 export interface ChallengeRecord {
   challengeId: string;
@@ -27,6 +35,32 @@ export interface ClaimedBlockRecord {
   challengeId?: string;
   redeemedAt: number;
   expiresAt?: number;
+  /** Session credited by this block (top-ups only). */
+  sessionId?: string;
+  /** Set while the paid handler is known to have failed, i.e. the payer got nothing yet. */
+  failedAt?: number;
+  /** Times the same proof was allowed to run the handler again. */
+  resumes?: number;
+}
+
+export interface RedemptionRef {
+  hash: string;
+  /** The challenge the block was redeemed with. */
+  challengeId: string;
+}
+
+export interface ResumeRedemptionResult {
+  resumed: boolean;
+  payer?: string;
+  amountRaw?: string;
+}
+
+export interface TopupLookupResult {
+  found: boolean;
+  sessionId?: string;
+  creditedRaw?: string;
+  balanceRaw?: string;
+  payer?: string;
 }
 
 interface UsedChallengeMarker {
@@ -177,6 +211,56 @@ export interface LedgerClient {
   creditFromBlock(input: CreditFromBlockInput): Promise<CreditFromBlockResult>;
   debit(sessionId: string, costRaw: string): Promise<DebitResult>;
   balance(sessionId: string): Promise<{ balanceRaw: string }>;
+
+  // Optional so that existing custom stores keep working. Without them a failed handler still
+  // consumes the payment, a lost top-up response cannot be fetched again, and expired session
+  // tokens cannot be renewed.
+
+  /** Records that the handler paid for by this block failed, so the same proof may resume. */
+  markRedemptionFailed?(input: RedemptionRef): Promise<{ marked: boolean }>;
+  /**
+   * Atomically takes back a redemption marked as failed. Must succeed at most once per failure,
+   * and only for the same block, challenge and resource.
+   */
+  resumeRedemption?(
+    input: RedemptionRef & { resource: string }
+  ): Promise<ResumeRedemptionResult>;
+  /** Finds the session that this block and intent already credited. Never credits. */
+  findTopup?(input: RedemptionRef): Promise<TopupLookupResult>;
+  /** Permanently blocks a session: debits fail and its tokens can no longer be renewed. */
+  revokeSession?(sessionId: string): Promise<void>;
+  isSessionRevoked?(sessionId: string): Promise<boolean>;
+}
+
+function asClaimedRecord(
+  value: boolean | ClaimedBlockRecord | undefined
+): ClaimedBlockRecord | null {
+  return value && typeof value === "object" ? value : null;
+}
+
+/** Returns the updated record, or null when this redemption cannot be marked as failed. */
+export function failRedemptionRecord(
+  record: ClaimedBlockRecord | null,
+  challengeId: string,
+  nowSeconds: number
+): ClaimedBlockRecord | null {
+  if (!record || !challengeId || record.challengeId !== challengeId) return null;
+  if (record.sessionId !== undefined || record.failedAt !== undefined) return null;
+  return { ...record, failedAt: nowSeconds };
+}
+
+/** Returns the updated record, or null when this proof may not run the handler (again). */
+export function resumeRedemptionRecord(
+  record: ClaimedBlockRecord | null,
+  challengeId: string,
+  resource: string
+): ClaimedBlockRecord | null {
+  if (!record || !challengeId || record.challengeId !== challengeId) return null;
+  if (record.resource !== resource || record.failedAt === undefined) return null;
+  const resumes = record.resumes ?? 0;
+  if (resumes >= MAX_REDEMPTION_RESUMES) return null;
+  const { failedAt: _failedAt, ...rest } = record;
+  return { ...rest, resumes: resumes + 1 };
 }
 
 function isNonNegativeIntString(v: unknown): v is string {
@@ -289,38 +373,58 @@ export class Nano402Ledger implements DurableObject {
       return;
     }
 
-    const prefixes = ["challenge:", "used_chal:", "block:"];
-    const toDelete: string[] = [];
-    let hasRemaining = false;
+    const storage = this.state.storage;
+    const cursor = await storage.get<{ prefix: string; after: string }>(PRUNE_CURSOR_KEY);
+    let prefixIndex = cursor ? Math.max(0, PRUNE_PREFIXES.indexOf(cursor.prefix)) : 0;
+    let after = cursor?.after;
+    let hasRemaining = cursor !== undefined;
+    let next: { prefix: string; after: string } | null = null;
 
-    for (const prefix of prefixes) {
-      const entries = await this.state.storage.list<{ expiresAt?: number }>({
+    for (let page = 0; prefixIndex < PRUNE_PREFIXES.length; page++) {
+      const prefix = PRUNE_PREFIXES[prefixIndex];
+      if (page >= PRUNE_MAX_PAGES_PER_ALARM) {
+        next = { prefix, after: after ?? prefix };
+        break;
+      }
+      const entries = await storage.list<{ expiresAt?: number }>({
         prefix,
+        limit: PRUNE_PAGE_SIZE,
+        ...(after !== undefined ? { startAfter: after } : {}),
       });
+      const expired: string[] = [];
+      let lastKey: string | undefined;
       for (const [key, value] of entries) {
+        lastKey = key;
         if (
           value &&
           typeof value === "object" &&
           typeof value.expiresAt === "number" &&
           value.expiresAt < now
         ) {
-          toDelete.push(key);
+          expired.push(key);
         } else {
           hasRemaining = true;
         }
       }
-    }
-
-    if (toDelete.length > 0) {
       // Cloudflare Durable Objects enforce a 128-key maximum per storage.delete(keys[]) call.
-      for (let i = 0; i < toDelete.length; i += DO_DELETE_BATCH_SIZE) {
-        await this.state.storage.delete(
-          toDelete.slice(i, i + DO_DELETE_BATCH_SIZE)
-        );
+      for (let i = 0; i < expired.length; i += DO_DELETE_BATCH_SIZE) {
+        await storage.delete(expired.slice(i, i + DO_DELETE_BATCH_SIZE));
+      }
+      if (entries.size < PRUNE_PAGE_SIZE || lastKey === undefined) {
+        prefixIndex += 1;
+        after = undefined;
+      } else {
+        after = lastKey;
       }
     }
-    if (hasRemaining && typeof this.state.storage.setAlarm === "function") {
-      await this.state.storage.setAlarm(Date.now() + ALARM_INTERVAL_MS);
+
+    if (next) await storage.put(PRUNE_CURSOR_KEY, next);
+    else if (cursor) await storage.delete(PRUNE_CURSOR_KEY);
+
+    if ((next || hasRemaining) && typeof storage.setAlarm === "function") {
+      await storage.setAlarm(
+        Date.now() + (next ? PRUNE_CONTINUE_DELAY_MS : ALARM_INTERVAL_MS)
+      );
     }
   }
 
@@ -356,6 +460,77 @@ export class Nano402Ledger implements DurableObject {
         `block:${hash.toUpperCase()}`
       );
       return Response.json({ claimed: Boolean(existing) }, { status: 200 });
+    }
+
+    if (
+      url.pathname === "/mark-redemption-failed" ||
+      url.pathname === "/resume-redemption" ||
+      url.pathname === "/find-topup"
+    ) {
+      const { hash, challengeId, resource } = body;
+      if (
+        !isNonEmptyString(hash) ||
+        !isValidBlockHash(hash) ||
+        !isNonEmptyString(challengeId)
+      ) {
+        return Response.json({ error: "Invalid hash or challengeId" }, { status: 400 });
+      }
+      return this.runTxn(async (txn) => {
+        const key = `block:${hash.toUpperCase()}`;
+        const record = asClaimedRecord(
+          await txn.get<boolean | ClaimedBlockRecord>(key)
+        );
+        if (url.pathname === "/mark-redemption-failed") {
+          const failed = failRedemptionRecord(
+            record,
+            challengeId,
+            Math.floor(Date.now() / 1000)
+          );
+          if (failed) await txn.put(key, failed);
+          return Response.json({ marked: failed !== null });
+        }
+        if (url.pathname === "/resume-redemption") {
+          const resumed = resumeRedemptionRecord(
+            record,
+            challengeId,
+            typeof resource === "string" ? resource : ""
+          );
+          if (resumed) await txn.put(key, resumed);
+          return Response.json({
+            resumed: resumed !== null,
+            ...(resumed
+              ? { payer: resumed.payer, amountRaw: resumed.amountRaw }
+              : {}),
+          } satisfies ResumeRedemptionResult);
+        }
+        if (!record || record.challengeId !== challengeId || !record.sessionId) {
+          return Response.json({ found: false } satisfies TopupLookupResult);
+        }
+        return Response.json({
+          found: true,
+          sessionId: record.sessionId,
+          creditedRaw: record.amountRaw,
+          balanceRaw: (await txn.get<string>(`bal:${record.sessionId}`)) ?? "0",
+          payer: record.payer,
+        } satisfies TopupLookupResult);
+      });
+    }
+
+    if (
+      url.pathname === "/revoke-session" ||
+      url.pathname === "/is-session-revoked"
+    ) {
+      const { sessionId } = body;
+      if (!isNonEmptyString(sessionId)) {
+        return Response.json({ error: "Invalid sessionId" }, { status: 400 });
+      }
+      const key = `revoked:${sessionId}`;
+      if (url.pathname === "/revoke-session") {
+        await this.state.storage.put(key, Math.floor(Date.now() / 1000));
+        return Response.json({ revoked: true });
+      }
+      const revoked = await this.state.storage.get<number>(key);
+      return Response.json({ revoked: revoked !== undefined });
     }
 
     if (url.pathname === "/issue-challenge") {
@@ -763,6 +938,7 @@ export class Nano402Ledger implements DurableObject {
           amountRaw,
           resource: "session:topup",
           challengeId: isNonEmptyString(intentId) ? intentId : undefined,
+          sessionId,
           redeemedAt: now,
           ...(blockExpiresAt !== undefined ? { expiresAt: blockExpiresAt } : {}),
         } satisfies ClaimedBlockRecord;
@@ -816,6 +992,12 @@ export class Nano402Ledger implements DurableObject {
         const key = `bal:${sessionId}`;
         const current = BigInt((await txn.get<string>(key)) ?? "0");
         const cost = BigInt(costRaw);
+        if ((await txn.get<number>(`revoked:${sessionId}`)) !== undefined) {
+          return Response.json(
+            { ok: false, balanceRaw: current.toString(), error: "Session revoked" },
+            { status: 401 }
+          );
+        }
         if (current < cost) {
           return Response.json(
             { ok: false, balanceRaw: current.toString() },
@@ -1030,6 +1212,32 @@ export function createDurableObjectLedgerClient(
       }
       return { balanceRaw: String(data.balanceRaw ?? "0") };
     },
+
+    async markRedemptionFailed(input) {
+      const { data } = await post("/mark-redemption-failed", { ...input });
+      return { marked: data.marked === true };
+    },
+
+    async resumeRedemption(input) {
+      const { data } = await post("/resume-redemption", { ...input });
+      return { ...(data as unknown as ResumeRedemptionResult), resumed: data.resumed === true };
+    },
+
+    async findTopup(input) {
+      const { data } = await post("/find-topup", { ...input });
+      return { ...(data as unknown as TopupLookupResult), found: data.found === true };
+    },
+
+    async revokeSession(sessionId) {
+      const { res } = await post("/revoke-session", { sessionId });
+      if (!res.ok) throw new Error("Failed to revoke session");
+    },
+
+    async isSessionRevoked(sessionId) {
+      const { res, data } = await post("/is-session-revoked", { sessionId });
+      if (!res.ok) throw new Error("Failed to check session revocation");
+      return data.revoked === true;
+    },
   };
 }
 
@@ -1081,6 +1289,7 @@ export class InMemoryLedgerClient implements LedgerClient {
   private readonly challenges = new Map<string, ChallengeRecord>();
   private readonly usedChallenges = new Map<string, UsedChallengeMarker>();
   private readonly balances = new Map<string, bigint>();
+  private readonly revokedSessions = new Set<string>();
   private opsSincePrune = 0;
 
   pruneExpired(nowSeconds = Math.floor(Date.now() / 1000)): number {
@@ -1388,6 +1597,7 @@ export class InMemoryLedgerClient implements LedgerClient {
       amountRaw: input.amountRaw,
       resource: "session:topup",
       challengeId: input.intentId,
+      sessionId: input.sessionId,
       redeemedAt: now,
       ...(blockExpiresAt !== undefined ? { expiresAt: blockExpiresAt } : {}),
     });
@@ -1426,6 +1636,14 @@ export class InMemoryLedgerClient implements LedgerClient {
     }
     const current = this.balances.get(sessionId) ?? 0n;
     const cost = BigInt(costRaw);
+    if (this.revokedSessions.has(sessionId)) {
+      return {
+        ok: false,
+        status: 401,
+        balanceRaw: current.toString(),
+        error: "Session revoked",
+      };
+    }
     if (current < cost) {
       return { ok: false, status: 402, balanceRaw: current.toString() };
     }
@@ -1437,5 +1655,53 @@ export class InMemoryLedgerClient implements LedgerClient {
   async balance(sessionId: string): Promise<{ balanceRaw: string }> {
     const current = this.balances.get(sessionId) ?? 0n;
     return { balanceRaw: current.toString() };
+  }
+
+  async markRedemptionFailed(input: RedemptionRef): Promise<{ marked: boolean }> {
+    const key = input.hash.toUpperCase();
+    const failed = failRedemptionRecord(
+      this.blocks.get(key) ?? null,
+      input.challengeId,
+      Math.floor(Date.now() / 1000)
+    );
+    if (failed) this.blocks.set(key, failed);
+    return { marked: failed !== null };
+  }
+
+  async resumeRedemption(
+    input: RedemptionRef & { resource: string }
+  ): Promise<ResumeRedemptionResult> {
+    const key = input.hash.toUpperCase();
+    const resumed = resumeRedemptionRecord(
+      this.blocks.get(key) ?? null,
+      input.challengeId,
+      input.resource
+    );
+    if (!resumed) return { resumed: false };
+    this.blocks.set(key, resumed);
+    return { resumed: true, payer: resumed.payer, amountRaw: resumed.amountRaw };
+  }
+
+  async findTopup(input: RedemptionRef): Promise<TopupLookupResult> {
+    const record = this.blocks.get(input.hash.toUpperCase());
+    if (!record?.sessionId || !input.challengeId || record.challengeId !== input.challengeId) {
+      return { found: false };
+    }
+    return {
+      found: true,
+      sessionId: record.sessionId,
+      creditedRaw: record.amountRaw,
+      balanceRaw: (this.balances.get(record.sessionId) ?? 0n).toString(),
+      payer: record.payer,
+    };
+  }
+
+  async revokeSession(sessionId: string): Promise<void> {
+    if (!isNonEmptyString(sessionId)) throw new Error("Invalid sessionId");
+    this.revokedSessions.add(sessionId);
+  }
+
+  async isSessionRevoked(sessionId: string): Promise<boolean> {
+    return this.revokedSessions.has(sessionId);
   }
 }

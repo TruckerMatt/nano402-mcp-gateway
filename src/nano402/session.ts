@@ -15,11 +15,23 @@ export interface VerifySessionTokenOptions {
   nowSeconds?: number;
   requireExp?: boolean;
   clockSkewSeconds?: number;
+  /** Also accept a correctly signed token that expired less than this long ago (renewal only). */
+  expiredGraceSeconds?: number;
 }
 
 export type VerifySessionTokenResult =
   | { valid: true; payload: SessionTokenPayload }
   | { valid: false; error: string };
+
+const PLACEHOLDER_SECRET_RE = /change[-_ ]?me|replace[-_ ]?me|your[-_ ]secret|placeholder/i;
+
+/** True for the example values shipped in templates, which anyone could sign tokens with. */
+export function isPlaceholderSecret(secret: string | undefined): boolean {
+  return secret !== undefined && PLACEHOLDER_SECRET_RE.test(secret);
+}
+
+export const PLACEHOLDER_SECRET_ERROR =
+  "Server misconfigured: SESSION_SECRET or CHALLENGE_SECRET is still the example value; set a long random secret";
 
 const DEFAULT_SESSION_TTL_SECONDS = 86_400;
 const STRICT_B64URL_RE = /^[A-Za-z0-9_-]+$/;
@@ -182,7 +194,7 @@ export async function verifySessionToken(
     if (typeof payload.exp !== "number" || !Number.isFinite(payload.exp)) {
       return { valid: false, error: "Invalid session token exp claim" };
     }
-    if (now >= payload.exp) {
+    if (now >= payload.exp + Math.max(0, options.expiredGraceSeconds ?? 0)) {
       return { valid: false, error: "Session token expired" };
     }
   }

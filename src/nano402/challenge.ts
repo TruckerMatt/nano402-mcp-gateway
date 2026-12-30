@@ -18,7 +18,8 @@ export interface StatelessChallengePayload {
 }
 
 export interface VerifyChallengeTokenExpected {
-  resource: string;
+  /** Omit to accept a token for any resource (read-only lookups only, never redemption). */
+  resource?: string;
   payTo: string;
   network: NanoNetwork;
   nowSeconds: number;
@@ -39,13 +40,27 @@ export type VerifyChallengeTokenResult =
       error: string;
     };
 
-export type UniqueInvoiceMode = "raw" | "wallet";
+/**
+ * How invoice amounts are made unique. Only "raw" (a random 1..10^15 raw offset) exists: the old
+ * "wallet" mode had 99 possible offsets, so amounts could be guessed and payments stolen.
+ */
+export type UniqueInvoiceMode = "raw";
+
+/** Throws for the removed "wallet" mode instead of silently changing what a config means. */
+export function assertUniqueInvoiceMode(mode: unknown): asserts mode is UniqueInvoiceMode {
+  if (mode !== "raw") {
+    throw new Error(
+      `Unsupported uniqueInvoiceMode "${String(mode)}": only "raw" is available. The "wallet" mode was removed because its 99 possible amounts let one payer claim another payer's payment.`
+    );
+  }
+}
+
+/** Largest offset that a unique invoice amount can add to the base price. */
+export const MAX_INVOICE_OFFSET_RAW = 10n ** 15n;
 
 const STRICT_B64URL_RE = /^[A-Za-z0-9_-]+$/;
 const UNSIGNED_INT_RE = /^\d+$/;
-const MAX_OFFSET = 10n ** 15n; // <= 0.000000000000001 XNO (economically negligible, collision-resistant)
-const WALLET_OFFSET_UNIT = 10n ** 24n; // 0.000001 XNO (6 decimals — preserved by Natrium/Nault/Nautilus/Cake)
-const WALLET_MAX_STEPS = 99n; // 0.000001..0.000099 XNO
+const UINT128_MAX = (1n << 128n) - 1n;
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder("utf-8", { fatal: true });
 
@@ -81,14 +96,14 @@ export function generateUniqueInvoiceAmount(
   if (baseRaw < 0n) {
     throw new Error("baseRaw must be non-negative");
   }
+  assertUniqueInvoiceMode(mode);
+  if (baseRaw + MAX_INVOICE_OFFSET_RAW > UINT128_MAX) {
+    throw new Error("baseRaw is too large");
+  }
   const buf = new Uint32Array(2);
   crypto.getRandomValues(buf);
   const rand = (BigInt(buf[0]) << 32n) | BigInt(buf[1]); // uniform in [0, 2^64 - 1]
-  if (mode === "wallet") {
-    const step = (rand % WALLET_MAX_STEPS) + 1n; // in [1, 99]
-    return baseRaw + step * WALLET_OFFSET_UNIT;
-  }
-  const offset = (rand % MAX_OFFSET) + 1n; // in [1, 10^15]
+  const offset = (rand % MAX_INVOICE_OFFSET_RAW) + 1n; // in [1, 10^15]
   return baseRaw + offset;
 }
 
@@ -231,7 +246,7 @@ export async function verifyChallengeToken(
   }
 
   if (
-    payload.r !== expected.resource ||
+    (expected.resource !== undefined && payload.r !== expected.resource) ||
     normalizeNanoAddress(payload.p) !== normalizeNanoAddress(expected.payTo) ||
     payload.n !== expected.network
   ) {
