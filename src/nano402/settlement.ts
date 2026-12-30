@@ -28,6 +28,8 @@ export interface SettlementOptions {
   network: NanoNetwork;
   priceRaw: bigint;
   challengeSecret?: string;
+  /** Must equal the `aud` the challenge was signed with. Omit when tokens are not bound to a site. */
+  audience?: string;
   requireChallenge: boolean;
   requireConfirmed: boolean;
   strictTimestamp: boolean;
@@ -211,15 +213,28 @@ export async function settlePaymentHeader(
 
     if (opts.challengeSecret && tokenOrId.includes(".")) {
       // Stateless HMAC challenge: nothing was stored when the 402 was issued.
-      const verified = await verifyChallengeToken(tokenOrId, opts.challengeSecret, {
+      const expected = {
         resource: opts.resource,
         payTo,
         network: opts.network,
+        audience: opts.audience,
         nowSeconds: opts.requestReceivedAt,
         minAmountRaw: opts.priceRaw,
         graceSeconds,
-      });
-      if (!verified.valid) return fail(verified.status, verified.error, verified.code);
+      };
+      const verified = await verifyChallengeToken(tokenOrId, opts.challengeSecret, expected);
+      if (!verified.valid) {
+        if (verified.code === "CHALLENGE_EXPIRED") {
+          // Too late for a new payment, but a recorded one whose handler failed is still owed.
+          const signed = await verifyChallengeToken(tokenOrId, opts.challengeSecret, {
+            ...expected,
+            ignoreExpiry: true,
+          });
+          const resumed = signed.valid ? await resume(signed.payload.cid) : null;
+          if (resumed) return resumed;
+        }
+        return fail(verified.status, verified.error, verified.code);
+      }
       if (BigInt(accepted.amount) !== BigInt(verified.payload.a)) {
         return fail(
           402,
@@ -345,6 +360,9 @@ export async function settlePaymentHeader(
     nowSeconds: opts.requestReceivedAt,
   });
   if (!redeemed.redeemed) {
+    // The same proof was used by a parallel request, whose handler may have failed meanwhile.
+    const resumed = redeemed.code === "BLOCK_REPLAY" ? await resume(challengeId) : null;
+    if (resumed) return resumed;
     return fail(
       redeemed.status,
       redeemed.error ?? "Payment redemption failed",
@@ -371,11 +389,27 @@ export async function releaseFailedPayment(
   ledger: LedgerClient,
   paid:
     | { method: "x402"; hash: string; challengeId?: string }
-    | { method: "session"; sessionId: string; costRaw: string }
+    | {
+        method: "session";
+        sessionId: string;
+        costRaw: string;
+        /** Identifies this refund, so that repeating it cannot pay twice. Random by default. */
+        operationId?: string;
+      }
 ): Promise<void> {
   try {
     if (paid.method === "session") {
-      await ledger.credit(paid.sessionId, paid.costRaw);
+      const operationId = paid.operationId ?? `refund:${crypto.randomUUID()}`;
+      // Repeating is only safe when the ledger promises to apply an operation id once.
+      const attempts = ledger.idempotentCredit === true ? 3 : 1;
+      for (let attempt = 1; ; attempt++) {
+        try {
+          await ledger.credit(paid.sessionId, paid.costRaw, operationId);
+          break;
+        } catch (err) {
+          if (attempt >= attempts) throw err;
+        }
+      }
     } else if (paid.challengeId) {
       await ledger.markRedemptionFailed?.({
         hash: paid.hash,

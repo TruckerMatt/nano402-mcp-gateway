@@ -49,7 +49,7 @@ async function makeGateway(nano: FakeNano, run: () => unknown) {
     payTo: MERCHANT,
     defaultPriceXno: "0.001",
     rpcClient: nano.merchantRpc,
-    sessionSecret: "wallet-http-test-secret-0123456789",
+    sessionSecret: "wallet-http-suite-0123456789",
     port: 0,
   });
   cleanups.push(() => gateway.close());

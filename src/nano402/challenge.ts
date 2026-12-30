@@ -15,7 +15,17 @@ export interface StatelessChallengePayload {
   exp: number; // unix seconds
   ex: boolean; // true if exact amount match is required
   sid?: string; // optional bound sessionId for top-up intents
+  /** Site that issued the token. Another site with the same secret and address refuses it. */
+  aud?: string;
+  /** Set by signChallengeToken. Tokens without it come from releases before the late grace. */
+  v?: number;
 }
+
+/**
+ * Only tokens of this version may be used after they expired. Older releases forgot a redeemed
+ * block after one hour, so an expired token of theirs may have been used already with no trace.
+ */
+export const CHALLENGE_TOKEN_VERSION = 2;
 
 export interface VerifyChallengeTokenExpected {
   /** Omit to accept a token for any resource (read-only lookups only, never redemption). */
@@ -23,7 +33,15 @@ export interface VerifyChallengeTokenExpected {
   payTo: string;
   network: NanoNetwork;
   nowSeconds: number;
+  /** Extra time after expiry. Ignored for tokens older than CHALLENGE_TOKEN_VERSION. */
   graceSeconds?: number;
+  /**
+   * Accept an expired token of any age. Only for finding a payment that is already recorded,
+   * never for accepting a new one.
+   */
+  ignoreExpiry?: boolean;
+  /** Refuse tokens that were issued for another site. */
+  audience?: string;
   minAmountRaw?: bigint;
   clockSkewSeconds?: number;
 }
@@ -115,7 +133,7 @@ export async function signChallengeToken(
     throw new Error("secret must be a non-empty string");
   }
   const payloadB64 = encodeBytesToBase64Url(
-    textEncoder.encode(JSON.stringify(payload))
+    textEncoder.encode(JSON.stringify({ ...payload, v: CHALLENGE_TOKEN_VERSION }))
   );
   const key = await importChallengeKey(secret);
   const sig = await crypto.subtle.sign(
@@ -215,7 +233,9 @@ export async function verifyChallengeToken(
     !Number.isFinite(payload.exp) ||
     typeof payload.ex !== "boolean" ||
     (payload.sid !== undefined &&
-      (typeof payload.sid !== "string" || payload.sid.trim().length === 0))
+      (typeof payload.sid !== "string" || payload.sid.trim().length === 0)) ||
+    (payload.aud !== undefined && typeof payload.aud !== "string") ||
+    (payload.v !== undefined && typeof payload.v !== "number")
   ) {
     return {
       valid: false,
@@ -235,8 +255,9 @@ export async function verifyChallengeToken(
     };
   }
 
-  const graceSeconds = expected.graceSeconds ?? 0;
-  if (expected.nowSeconds >= payload.exp + graceSeconds) {
+  const isCurrentVersion = (payload.v ?? 1) >= CHALLENGE_TOKEN_VERSION;
+  const graceSeconds = isCurrentVersion ? (expected.graceSeconds ?? 0) : 0;
+  if (!expected.ignoreExpiry && expected.nowSeconds >= payload.exp + graceSeconds) {
     return {
       valid: false,
       status: 402,
@@ -248,7 +269,11 @@ export async function verifyChallengeToken(
   if (
     (expected.resource !== undefined && payload.r !== expected.resource) ||
     normalizeNanoAddress(payload.p) !== normalizeNanoAddress(expected.payTo) ||
-    payload.n !== expected.network
+    payload.n !== expected.network ||
+    // A current token without a site was issued by a server that does not bind its tokens.
+    (expected.audience !== undefined &&
+      (isCurrentVersion || payload.aud !== undefined) &&
+      payload.aud !== expected.audience)
   ) {
     return {
       valid: false,

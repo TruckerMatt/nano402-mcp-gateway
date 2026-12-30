@@ -772,14 +772,8 @@ export async function verifyAndSettleNanoPayment(
       : { valid: false, code: "RPC_ERROR", error: ledgerBlock.error };
   }
 
-  if (info.subtype !== undefined && info.subtype !== "send") {
-    return {
-      valid: false,
-      code: "WRONG_SUBTYPE",
-      error: "Block subtype is not send",
-    };
-  }
-
+  // info.subtype is only a claim. That the block is a send follows from its link (checked here)
+  // and from the lower balance than in the block before it (proveSentAmount).
   // Destination comes from the hash-covered link, never from the node's link_as_account.
   if (ledgerBlock.block.link !== payToKey) return destinationMismatch;
 
@@ -876,4 +870,98 @@ export async function verifyAndSettleNanoPayment(
 /** True when an RPC error means "no node knows this block", as opposed to an outage. */
 export function isBlockNotFoundError(error: string | undefined): boolean {
   return error !== undefined && BLOCK_NOT_FOUND_RE.test(error);
+}
+
+const MAX_PROOF_REDIRECTS = 5;
+
+/** A request that carries a payment proof was redirected to a place the proof must not go. */
+export class ProofRedirectError extends Error {}
+
+function absoluteUrl(input: RequestInfo | URL): URL | null {
+  const base = (globalThis as { location?: { href?: string } }).location?.href;
+  try {
+    return new URL(input instanceof Request ? input.url : String(input), base);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Where to send the proof when the 402 answer came through a redirect: undefined means the
+ * original URL. Throws when another site asks for the payment, before anything is paid.
+ */
+export function paymentSubmitUrl(
+  input: RequestInfo | URL,
+  method: string,
+  res: Response
+): string | undefined {
+  const requested = absoluteUrl(input);
+  if (!res.redirected || !res.url || !requested) return undefined;
+  const { origin } = new URL(res.url);
+  if (origin !== requested.origin) {
+    throw new Error(
+      `The request was redirected to another site, ${origin}, which asks for payment. Nothing was paid; call that URL directly if you trust it.`
+    );
+  }
+  return ["GET", "HEAD"].includes(method.toUpperCase()) ? res.url : undefined;
+}
+
+/**
+ * fetch() for a request that carries a payment proof. A plain fetch would hand the proof to
+ * whatever site a redirect points to; here redirects are followed only within the same origin,
+ * anything else throws a ProofRedirectError. Browsers hide the target of a redirect, so there
+ * every redirect throws.
+ */
+export async function fetchWithPaymentProof(
+  fetchImpl: typeof fetch,
+  input: RequestInfo | URL,
+  init: RequestInit
+): Promise<Response> {
+  const copy = (source: RequestInfo | URL) =>
+    (source instanceof Request ? source.clone() : source) as RequestInfo | URL;
+  if (init.redirect === "manual" || init.redirect === "error") {
+    return fetchImpl(copy(input), init);
+  }
+  const start = absoluteUrl(input);
+  let target = input;
+  let current: RequestInit = { ...init, redirect: "manual" };
+  for (let hop = 0; ; hop++) {
+    const res = await fetchImpl(copy(target), current);
+    const location = res.headers.get("Location");
+    if (
+      (res.type as string) !== "opaqueredirect" &&
+      (![301, 302, 303, 307, 308].includes(res.status) || !location)
+    ) {
+      return res;
+    }
+    let next: URL | null = null;
+    try {
+      if (location) next = new URL(location, absoluteUrl(target) ?? undefined);
+    } catch {
+      // Handled below as a redirect that cannot be followed.
+    }
+    if (!start || !next || next.origin !== start.origin || hop >= MAX_PROOF_REDIRECTS) {
+      throw new ProofRedirectError(
+        `The server redirected the paid request${next ? ` to ${next.origin}` : ""}; the payment proof was not sent there`
+      );
+    }
+    const method = (
+      current.method ?? (target instanceof Request ? target.method : "GET")
+    ).toUpperCase();
+    if (
+      (res.status === 303 && method !== "HEAD") ||
+      ([301, 302].includes(res.status) && method === "POST")
+    ) {
+      const headers = new Headers(current.headers);
+      headers.delete("Content-Type");
+      headers.delete("Content-Length");
+      current = { ...current, method: "GET", body: undefined, headers };
+      target = next.href;
+    } else {
+      target =
+        target instanceof Request
+          ? new Request(next.href, target.clone() as unknown as RequestInit)
+          : next.href;
+    }
+  }
 }

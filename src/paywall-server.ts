@@ -76,7 +76,7 @@ const PROTOCOL_VERSIONS = new Set(["2024-11-05", "2025-03-26", "2025-06-18"]);
 const NOT_EXECUTED_RPC_CODES = new Set([-32700, -32600, -32601, -32602]);
 
 export const PLACEHOLDER_SECRET_ERROR =
-  "The session secret is still an example value; set NANO402_SESSION_SECRET to a long random secret";
+  "The session secret is an example value or too short; set NANO402_SESSION_SECRET to a random secret, for example from: openssl rand -hex 32";
 
 function isLoopbackHost(h: string): boolean {
   const lower = h.toLowerCase();
@@ -278,6 +278,8 @@ export async function createMcpPaywallServer(
     // The address of the MCP endpoint itself is fine too.
     publicBaseUrl = `${parsedPub.origin}${parsedPub.pathname}`.replace(/(?:\/mcp)?\/*$/, "");
   }
+  /** Invoices are only good for the gateway that issued them, even if two share a secret. */
+  const audience = publicBaseUrl?.toLowerCase();
   const publicHost = publicBaseUrl ? new URL(publicBaseUrl) : null;
   const boundToLoopback = isLoopbackHost(host);
 
@@ -535,6 +537,7 @@ export async function createMcpPaywallServer(
           iat: now,
           exp: expiresAt,
           ex: true,
+          ...(audience ? { aud: audience } : {}),
           ...(boundSessionId ? { sid: boundSessionId } : {}),
         },
         sessionSecret
@@ -586,6 +589,7 @@ export async function createMcpPaywallServer(
           resource: TOPUP_RESOURCE,
           payTo,
           network,
+          audience,
           nowSeconds: now,
           minAmountRaw: minTopupRaw,
           graceSeconds: DEFAULT_LATE_PROOF_GRACE_SECONDS,
@@ -643,23 +647,27 @@ export async function createMcpPaywallServer(
           transaction: credited.transaction,
         });
       };
+      /** The same payment for the same intent, credited before: answers like the first time. */
+      const repliedToRepeat = async (hash: string): Promise<boolean> => {
+        const earlier = await ledger.findTopup?.({ hash, challengeId: intent.cid });
+        if (
+          !earlier?.found ||
+          !earlier.sessionId ||
+          (intent.sid && intent.sid !== earlier.sessionId) ||
+          (await ledger.isSessionRevoked?.(earlier.sessionId))
+        ) {
+          return false;
+        }
+        await topupReply({
+          sessionId: earlier.sessionId,
+          balanceRaw: earlier.balanceRaw ?? "0",
+          transaction: hash,
+        });
+        return true;
+      };
       const candidate = resolveCandidateBlockHash(proof);
       if (candidate && (await ledger.isBlockClaimed(candidate))) {
-        // The same payment for the same intent: the first reply was lost. Nothing is credited.
-        const earlier = await ledger.findTopup?.({ hash: candidate, challengeId: intent.cid });
-        if (
-          earlier?.found &&
-          earlier.sessionId &&
-          (!intent.sid || intent.sid === earlier.sessionId) &&
-          !(await ledger.isSessionRevoked?.(earlier.sessionId))
-        ) {
-          await topupReply({
-            sessionId: earlier.sessionId,
-            balanceRaw: earlier.balanceRaw ?? "0",
-            transaction: candidate,
-          });
-          return;
-        }
+        if (await repliedToRepeat(candidate)) return;
         sendJson(res, 409, { error: "Block already redeemed", code: "BLOCK_REPLAY" });
         return;
       }
@@ -713,6 +721,9 @@ export async function createMcpPaywallServer(
         nowSeconds: now,
       });
       if (!credit.credited || !credit.balanceRaw) {
+        // An identical request that arrived at the same time was faster.
+        const repeat = credit.code === "BLOCK_REPLAY" || credit.code === "INTENT_REDEEMED";
+        if (repeat && (await repliedToRepeat(verification.hash))) return;
         sendJson(res, credit.status, { error: credit.error, code: credit.code });
         return;
       }
@@ -1020,6 +1031,7 @@ export async function createMcpPaywallServer(
           resource: resourceKey,
           payTo,
           network,
+          audience,
           priceRaw: requiredRaw,
           challengeSecret: sessionSecret,
           requireChallenge: true,
@@ -1072,6 +1084,7 @@ export async function createMcpPaywallServer(
             iat: requestReceivedAt,
             exp: expiresAt,
             ex: true,
+            ...(audience ? { aud: audience } : {}),
           },
           sessionSecret
         );
@@ -1110,7 +1123,14 @@ export async function createMcpPaywallServer(
       const releasePayment = async (): Promise<{ refunded: boolean; resumable: boolean }> => {
         try {
           if (paidSession) {
-            const refund = await ledger.credit(paidSession.sessionId, paidSession.amountRaw);
+            const { sessionId, amountRaw } = paidSession;
+            const operationId = `refund:${randomUUID()}`;
+            const credit = () => ledger.credit(sessionId, amountRaw, operationId);
+            // Repeating is only safe when the ledger applies an operation id once.
+            const refund = await credit().catch((err) => {
+              if (ledger.idempotentCredit !== true) throw err;
+              return credit();
+            });
             extraHeaders["X-Nano402-Balance-Raw"] = refund.balanceRaw;
             return { refunded: true, resumable: false };
           }

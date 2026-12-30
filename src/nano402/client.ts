@@ -5,9 +5,12 @@ import {
   decodePaymentRequired,
   decodePaymentResponse,
   encodeBase64Json,
+  fetchWithPaymentProof,
   isValidBlockHash,
   isValidNanoAddress,
   normalizeNanoAddress,
+  paymentSubmitUrl,
+  ProofRedirectError,
   xnoToRaw,
   type NanoNetwork,
   type NanoPaymentProof,
@@ -26,6 +29,10 @@ export type Nano402ErrorCode =
   | "NON_REPLAYABLE_BODY"
   /** The wallet may or may not have paid. Calling fetch again checks the same payment. */
   | "PAYMENT_UNKNOWN"
+  /** Nothing was sent: the wallet refused the connection. */
+  | "WALLET_UNREACHABLE"
+  /** Nothing was sent: the invoice had expired, or was about to, before it could be paid. */
+  | "INVOICE_EXPIRED"
   /** Paid, but the server could not be reached. The proof is kept and used by the next call. */
   | "PAYMENT_PENDING"
   /** Paid, but the server refused the proof for good. The proof is in error.details. */
@@ -54,6 +61,16 @@ export interface NanoPaymentSigner {
     requirements: PaymentRequirements,
     resource: ResourceInfo
   ): Promise<NanoPaymentProof>;
+  /**
+   * Finds out whether an earlier pay() for these requirements went through, WITHOUT sending
+   * anything. Used once the invoice has expired, when pay() may no longer be called. Return null
+   * when no payment is found. Without this method such a payment stays PAYMENT_UNKNOWN until the
+   * caller drops it with client.dropPendingPayment().
+   */
+  lookup?(
+    requirements: PaymentRequirements,
+    resource: ResourceInfo
+  ): Promise<NanoPaymentProof | null>;
 }
 
 export interface RpcWalletSignerOptions {
@@ -78,6 +95,44 @@ function generateIdempotencyId(): string {
 export const DEFAULT_MAX_AMOUNT_XNO = "0.1";
 const DEFAULT_MAX_PROOF_RETRIES = 3;
 const DEFAULT_MAX_RETRY_DELAY_MS = 10_000;
+/** Stop paying an invoice this long before it expires (less for very short-lived invoices). */
+const PAY_MARGIN_SECONDS = 15;
+/** A token this close to its end may already be expired by the server's clock. */
+const TOKEN_CLOCK_SKEW_SECONDS = 300;
+/** Failures to connect. The request never left, so the wallet cannot have acted on it. */
+const NOT_CONNECTED_CODES = new Set([
+  "ECONNREFUSED",
+  "ENOTFOUND",
+  "EAI_AGAIN",
+  "EHOSTUNREACH",
+  "ENETUNREACH",
+  "UND_ERR_CONNECT_TIMEOUT",
+]);
+
+function neverConnected(err: unknown): boolean {
+  const cause = (err as { cause?: unknown } | null)?.cause ?? err;
+  // Node tries several addresses of a host and then reports all failures together.
+  const errors = (cause as { errors?: unknown } | null)?.errors;
+  if (Array.isArray(errors) && errors.length > 0) return errors.every(neverConnected);
+  return NOT_CONNECTED_CODES.has(String((cause as { code?: unknown } | null)?.code));
+}
+
+/**
+ * Last moment (by the local clock) to start paying. The lifetime counted from the arrival of
+ * the invoice holds also when the local clock is slow; the invoice's own date can only shorten it.
+ */
+function lastPaymentTime(
+  maxTimeoutSeconds: number,
+  expiresAt: unknown,
+  receivedAt: number
+): number {
+  let lifetime = maxTimeoutSeconds;
+  if (typeof expiresAt === "number" && Number.isFinite(expiresAt)) {
+    lifetime = Math.min(lifetime, expiresAt - receivedAt);
+  }
+  return receivedAt + lifetime - Math.min(PAY_MARGIN_SECONDS, maxTimeoutSeconds / 4);
+}
+
 const RETRYABLE_402_CODES = new Set([
   "NOT_CONFIRMED",
   "RPC_ERROR",
@@ -208,10 +263,52 @@ export function createRpcWalletSigner(
         };
       } catch (err) {
         if (err instanceof Nano402Error) throw err;
+        if (!controller.signal.aborted && neverConnected(err)) {
+          throw new Nano402Error(
+            "WALLET_UNREACHABLE",
+            "Wallet RPC send: could not connect to the wallet, so nothing was sent",
+            { id, cause: err }
+          );
+        }
         throw unknown(controller.signal.aborted ? "timed out" : "connection failed", err);
       } finally {
         clearTimeout(timer);
       }
+    },
+
+    async lookup(requirements) {
+      // Only a unique amount identifies the payment of this invoice in the account history.
+      if (requirements.extra?.exactAmount !== true) return null;
+      const res = await fetchImpl(opts.rpcUrl, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", ...(opts.headers ?? {}) },
+        body: JSON.stringify({
+          action: "account_history",
+          account: normalizeNanoAddress(opts.sourceAccount),
+          count: "200",
+        }),
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      const data = (await res.json()) as { history?: unknown };
+      const history = Array.isArray(data?.history)
+        ? (data.history as Array<Record<string, unknown> | null>)
+        : [];
+      const payTo = normalizeNanoAddress(requirements.payTo);
+      const sent = history.find(
+        (entry) =>
+          entry?.type === "send" &&
+          typeof entry.account === "string" &&
+          normalizeNanoAddress(entry.account) === payTo &&
+          entry.amount === requirements.amount &&
+          typeof entry.hash === "string" &&
+          isValidBlockHash(entry.hash)
+      );
+      return sent
+        ? {
+            hash: String(sent.hash).toUpperCase(),
+            challengeId: requirements.extra?.challengeId,
+          }
+        : null;
     },
   };
 }
@@ -266,10 +363,15 @@ export interface PendingPayment {
   resource: ResourceInfo;
   /** Missing when it is unknown whether the wallet paid. */
   proof?: NanoPaymentProof;
+  /** Unix time after which the wallet is no longer asked to pay, only to look the payment up. */
+  payBefore?: number;
+  /** Where the invoice came from when the request was redirected within the same origin. */
+  submitUrl?: string;
 }
 
 interface PendingTopup {
   requirements: PaymentRequirements;
+  payBefore: number;
   intentToken: string;
   /** Session token that the intent was bound to. */
   boundToken?: string;
@@ -473,12 +575,87 @@ export class Nano402Client {
     return [...this.unsettledPayments];
   }
 
-  private isLocallyExpired(token: string): boolean {
+  /**
+   * Forgets every open payment and top-up for this URL, so that the next call pays anew. Only
+   * for payments the wallet certainly did not make, or that are given up: a forgotten payment is
+   * never looked for again. Returns what was forgotten, including any proof.
+   */
+  dropPendingPayment(url: string, method = "GET"): PendingPayment[] {
+    const dropped: PendingPayment[] = [];
+    for (let i = this.unsettledPayments.length - 1; i >= 0; i--) {
+      const open = this.unsettledPayments[i];
+      if (open.url === url && open.method === method.toUpperCase()) {
+        dropped.unshift(...this.unsettledPayments.splice(i, 1));
+      }
+    }
+    for (const [key, topup] of this.unsettledTopups) {
+      if ((JSON.parse(key) as string[])[0] !== url) continue;
+      this.unsettledTopups.delete(key);
+      dropped.push({
+        method: "POST",
+        url,
+        accepted: topup.requirements,
+        resource: { url },
+        proof: topup.proof,
+        payBefore: topup.payBefore,
+      });
+    }
+    return dropped;
+  }
+
+  /**
+   * Asks the wallet to pay, or, once the invoice is too old, only whether it has paid. `retry`
+   * means that an earlier attempt for the same invoice ended without a clear answer.
+   */
+  private async payInvoice(
+    requirements: PaymentRequirements,
+    resource: ResourceInfo,
+    payBefore: number,
+    retry: boolean
+  ): Promise<NanoPaymentProof> {
+    const signer = this.signer!;
+    if (this.getNow() < payBefore) {
+      try {
+        return await signer.pay(requirements, resource);
+      } catch (err) {
+        // "Could not connect" says nothing about the earlier attempt.
+        const settled =
+          !retry || (err instanceof Nano402Error && err.code !== "WALLET_UNREACHABLE");
+        if (settled) throw err;
+        throw new Nano402Error(
+          "PAYMENT_UNKNOWN",
+          "The wallet could not be asked about an earlier payment, which may have been sent. Try again.",
+          { accepted: requirements, cause: err }
+        );
+      }
+    }
+    if (!retry) {
+      throw new Nano402Error(
+        "INVOICE_EXPIRED",
+        "The invoice has expired or is about to, so it was not paid. If this keeps happening, check this computer's clock.",
+        { accepted: requirements }
+      );
+    }
+    let cause: unknown;
+    try {
+      const found = await signer.lookup?.(requirements, resource);
+      if (found) return found;
+    } catch (err) {
+      cause = err;
+    }
+    throw new Nano402Error(
+      "PAYMENT_UNKNOWN",
+      "An earlier payment for this request may have been sent, but the wallet does not show it, and its invoice has expired. Nothing more is paid. Check the wallet, then call dropPendingPayment() to pay anew.",
+      { accepted: requirements, cause }
+    );
+  }
+
+  private isLocallyExpired(token: string, aheadSeconds = 5): boolean {
     const decoded = decodeSessionTokenUnsafe(token);
     return (
       typeof decoded?.exp === "number" &&
       Number.isFinite(decoded.exp) &&
-      this.getNow() >= decoded.exp - 5
+      this.getNow() >= decoded.exp - aheadSeconds
     );
   }
 
@@ -497,6 +674,11 @@ export class Nano402Client {
     if (!this.isLocallyExpired(token)) return;
     // Without a renewal URL just keep it: an expired token is not sent, but still worth money.
     if (!renewUrl) return;
+    await this.renewCurrentToken(token, renewUrl);
+  }
+
+  /** Replaces the current token by a fresh one, or drops it when the server refuses it for good. */
+  private async renewCurrentToken(token: string, renewUrl: string): Promise<void> {
     if (this.pendingRenewal?.token !== token) {
       const promise = this.renewToken(token, renewUrl).finally(() => {
         if (this.pendingRenewal?.token === token) this.pendingRenewal = null;
@@ -580,6 +762,7 @@ export class Nano402Client {
         res = await send();
       } catch (err) {
         networkError = err;
+        if (err instanceof ProofRedirectError) return { retryable: true, networkError };
       }
       if (res && !(await isRetryableProofResponse(res))) return { res, retryable: false };
       // PAYMENT-RESPONSE on a failure means that the payment went through and the paid handler
@@ -637,11 +820,23 @@ export class Nano402Client {
     let activeToken = this.currentSessionToken;
     let intentRes = await requestIntent(activeToken);
     if (intentRes.status === 401 && activeToken) {
-      // Server rejected stale/expired token BEFORE any funds moved; retry anonymously once.
-      activeToken = undefined;
-      this.currentSessionToken = undefined;
-      intentRes = await requestIntent(undefined);
+      // Expired by the server's clock, or no longer valid. A renewal keeps the prepaid balance;
+      // only a token that cannot be renewed is given up. No funds have moved yet.
+      const renewUrl = opts?.renewUrl ?? deriveRenewUrl(topupUrl);
+      if (this.currentSessionToken === activeToken) {
+        if (renewUrl) await this.renewCurrentToken(activeToken, renewUrl);
+        else this.currentSessionToken = undefined;
+      }
+      activeToken = this.currentSessionToken;
+      intentRes = await requestIntent(activeToken);
+      if (intentRes.status === 401 && activeToken) {
+        throw new Nano402Error(
+          "SESSION_RENEWAL_FAILED",
+          "The server refuses the prepaid session right after renewing it; its token was kept and nothing was paid"
+        );
+      }
     }
+    const intentReceivedAt = this.getNow();
 
     const intentData = await parseJsonSafe<{
       intentToken?: string;
@@ -717,7 +912,16 @@ export class Nano402Client {
     return this.settleTopup(
       key,
       topupUrl,
-      { requirements, intentToken: intentData.intentToken, boundToken: activeToken },
+      {
+        requirements,
+        intentToken: intentData.intentToken,
+        boundToken: activeToken,
+        payBefore: lastPaymentTime(
+          requirements.maxTimeoutSeconds,
+          intentData.expiresAt,
+          intentReceivedAt
+        ),
+      },
       opts
     );
   }
@@ -730,7 +934,12 @@ export class Nano402Client {
   ): Promise<TopupSessionResult> {
     if (!topup.proof) {
       try {
-        topup.proof = await this.signer!.pay(topup.requirements, { url: topupUrl });
+        topup.proof = await this.payInvoice(
+          topup.requirements,
+          { url: topupUrl },
+          topup.payBefore,
+          this.unsettledTopups.has(key)
+        );
       } catch (err) {
         if (err instanceof Nano402Error && err.code === "PAYMENT_UNKNOWN") {
           this.unsettledTopups.set(key, topup);
@@ -745,19 +954,23 @@ export class Nano402Client {
 
     // The intent is bound to one session, so use that session's token, renewed if necessary.
     let token = topup.boundToken;
-    if (token && this.isLocallyExpired(token)) {
-      if (this.currentSessionToken === token) {
-        await this.renewTokenIfExpired(opts?.renewUrl ?? deriveRenewUrl(topupUrl));
+    const renewUrl = opts?.renewUrl ?? deriveRenewUrl(topupUrl);
+    const useRenewedToken = async (old: string): Promise<boolean> => {
+      if (this.currentSessionToken === old && renewUrl) {
+        await this.renewCurrentToken(old, renewUrl);
       }
-      const sid = decodeSessionTokenUnsafe(token)?.sid;
+      const sid = decodeSessionTokenUnsafe(old)?.sid;
       const current = this.currentSessionToken;
-      if (current && decodeSessionTokenUnsafe(current)?.sid === sid) {
-        token = topup.boundToken = current;
+      if (!current || current === old || decodeSessionTokenUnsafe(current)?.sid !== sid) {
+        return false;
       }
-    }
+      token = topup.boundToken = current;
+      return true;
+    };
+    if (token && this.isLocallyExpired(token)) await useRenewedToken(token);
 
-    const { res, retryable, networkError } = await this.submitProof(() =>
-      this.fetchImpl(topupUrl, {
+    const submit = () => this.submitProof(() =>
+      fetchWithPaymentProof(this.fetchImpl, topupUrl, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
@@ -770,12 +983,21 @@ export class Nano402Client {
         }),
       })
     );
+    let { res, retryable, networkError } = await submit();
+    // Expired by the server's clock only: renew and hand the same payment in again.
+    if (res?.status === 401 && token && (await useRenewedToken(token))) {
+      ({ res, retryable, networkError } = await submit());
+    }
 
     if (!res || retryable) {
       throw new Nano402Error(
         "PAYMENT_PENDING",
         `Top-up was paid but not credited yet (${
-          res ? `HTTP ${res.status}` : "network error"
+          res
+            ? `HTTP ${res.status}`
+            : networkError instanceof ProofRedirectError
+              ? networkError.message
+              : "network error"
         }). Call topupSession again to finish it without paying twice.`,
         { proof, intentToken: topup.intentToken, cause: networkError }
       );
@@ -921,6 +1143,35 @@ export class Nano402Client {
     if (res.status !== 402) {
       return res;
     }
+    const receivedAt = this.getNow();
+
+    // The prepaid token may have expired by the server's clock although it looks valid here.
+    const sentToken = extraInitialHeaders.Authorization ? this.currentSessionToken : undefined;
+    const renewUrl =
+      this.sessionTopup?.renewUrl ??
+      (this.sessionTopup ? deriveRenewUrl(this.sessionTopup.url) : undefined);
+    if (sentToken && renewUrl && this.isLocallyExpired(sentToken, TOKEN_CLOCK_SKEW_SECONDS)) {
+      await this.renewCurrentToken(sentToken, renewUrl);
+      if (this.currentSessionToken && this.currentSessionToken !== sentToken) {
+        const again = await this.fetchImpl(
+          (retryInput instanceof Request ? retryInput.clone() : retryInput) as RequestInfo | URL,
+          {
+            ...init,
+            headers: buildMergedHeaders(input, init, {
+              Authorization: `Bearer ${this.currentSessionToken}`,
+            }),
+          }
+        );
+        if (again.status !== 402) return again;
+      }
+    }
+
+    let submitUrl: string | undefined;
+    try {
+      submitUrl = paymentSubmitUrl(input, method, res);
+    } catch (err) {
+      throw new Nano402Error("INVALID_402_CHALLENGE", (err as Error).message);
+    }
 
     const prHeader = res.headers.get("PAYMENT-REQUIRED");
     if (!prHeader) {
@@ -996,16 +1247,30 @@ export class Nano402Client {
 
     // Per-request x402 v2 settlement mode
     return this.settlePayment(
-      { method, url, accepted, resource: paymentRequired.resource },
+      {
+        method,
+        url,
+        accepted,
+        resource: paymentRequired.resource,
+        payBefore: lastPaymentTime(
+          accepted.maxTimeoutSeconds,
+          accepted.extra?.expiresAt,
+          receivedAt
+        ),
+        ...(submitUrl ? { submitUrl } : {}),
+      },
       retryInput,
-      init
+      init,
+      false
     );
   }
 
   private async settlePayment(
     payment: PendingPayment,
     input: RequestInfo | URL,
-    init?: RequestInit
+    init?: RequestInit,
+    /** True for a payment kept from an earlier call. */
+    reopened = true
   ): Promise<Response> {
     const { accepted, resource } = payment;
     let proof = payment.proof;
@@ -1015,7 +1280,13 @@ export class Nano402Client {
         throw new Nano402Error("SIGNER_REQUIRED", "A NanoPaymentSigner is required");
       }
       try {
-        proof = await this.signer.pay(accepted, resource);
+        proof = await this.payInvoice(
+          accepted,
+          resource,
+          // Saved by an older release: go by the invoice's own date, or do not pay at all.
+          payment.payBefore ?? (accepted.extra?.expiresAt ?? 0) - PAY_MARGIN_SECONDS,
+          reopened
+        );
       } catch (err) {
         if (err instanceof Nano402Error && err.code === "PAYMENT_UNKNOWN") {
           this.unsettledPayments.push(payment);
@@ -1038,10 +1309,15 @@ export class Nano402Client {
     });
 
     const { res, retryable, networkError } = await this.submitProof(() =>
-      this.fetchImpl((input instanceof Request ? input.clone() : input) as RequestInfo | URL, {
-        ...init,
-        headers,
-      })
+      fetchWithPaymentProof(
+        this.fetchImpl,
+        payment.submitUrl === undefined
+          ? input
+          : input instanceof Request
+            ? new Request(payment.submitUrl, input.clone() as unknown as RequestInit)
+            : payment.submitUrl,
+        { ...init, headers }
+      )
     );
 
     if (!res || retryable) {
@@ -1050,7 +1326,9 @@ export class Nano402Client {
     if (!res) {
       throw new Nano402Error(
         "PAYMENT_PENDING",
-        "Payment was sent but the server could not be reached. Repeat the request to use the same payment.",
+        networkError instanceof ProofRedirectError
+          ? `Payment was sent, but not delivered: ${networkError.message}. The proof is kept.`
+          : "Payment was sent but the server could not be reached. Repeat the request to use the same payment.",
         { proof, accepted, cause: networkError }
       );
     }

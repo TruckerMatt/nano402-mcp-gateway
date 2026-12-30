@@ -23,15 +23,28 @@ export type VerifySessionTokenResult =
   | { valid: true; payload: SessionTokenPayload }
   | { valid: false; error: string };
 
-const PLACEHOLDER_SECRET_RE = /change[-_ ]?me|replace[-_ ]?me|your[-_ ]secret|placeholder/i;
+const PLACEHOLDER_SECRET_RE =
+  /change[-_ ]?(?:me|this)|replace[-_ ]?(?:me|this|with)|insert[-_ ]|your[-_ ]|placeholder|example|<[^>]*>|(?:^|[-_ ])(?:dev|test|local|demo|sample|dummy|default|random|super)[-_ ]?secret|^secret/i;
 
-/** True for the example values shipped in templates, which anyone could sign tokens with. */
+/** Shorter secrets can be guessed offline from a single token. */
+export const MIN_SECRET_LENGTH = 16;
+
+/**
+ * True when a configured secret must be refused: an example value, a word anyone would try, or
+ * something shorter than MIN_SECRET_LENGTH. It catches common mistakes, it cannot prove that a
+ * secret is random. An unset or empty secret is not "placeholder"; callers handle that case.
+ */
 export function isPlaceholderSecret(secret: string | undefined): boolean {
-  return secret !== undefined && PLACEHOLDER_SECRET_RE.test(secret);
+  if (!secret) return false;
+  return (
+    secret.trim().length < MIN_SECRET_LENGTH ||
+    new Set(secret).size < 6 ||
+    PLACEHOLDER_SECRET_RE.test(secret)
+  );
 }
 
 export const PLACEHOLDER_SECRET_ERROR =
-  "Server misconfigured: SESSION_SECRET or CHALLENGE_SECRET is still the example value; set a long random secret";
+  "Server misconfigured: SESSION_SECRET or CHALLENGE_SECRET is an example value or shorter than 16 characters. Set a random one, for example the output of: openssl rand -hex 32";
 
 const DEFAULT_SESSION_TTL_SECONDS = 86_400;
 const STRICT_B64URL_RE = /^[A-Za-z0-9_-]+$/;

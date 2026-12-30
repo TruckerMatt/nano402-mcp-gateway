@@ -10,7 +10,15 @@ const PRUNE_PAGE_SIZE = 128;
 const PRUNE_MAX_PAGES_PER_ALARM = 40;
 const PRUNE_CONTINUE_DELAY_MS = 1000;
 const PRUNE_CURSOR_KEY = "prune:cursor";
-const PRUNE_PREFIXES = ["challenge:", "used_chal:", "block:"];
+const PRUNE_PREFIXES = ["challenge:", "used_chal:", "block:", "credit_op:"];
+/**
+ * Stored blocks are never deleted earlier than this after their redemption, whatever their own
+ * expiresAt says: records written by older releases expire before the newer late-proof window.
+ */
+const MIN_BLOCK_RETENTION_SECONDS = 7 * 86_400;
+/** How long a payment whose handler failed can still be used, also after its challenge expired. */
+export const FAILED_REDEMPTION_RETENTION_SECONDS = 7 * 86_400;
+const CREDIT_OPERATION_TTL_SECONDS = 7 * 86_400;
 /** How often one payment may be used again after the paid handler failed. */
 const MAX_REDEMPTION_RESUMES = 5;
 
@@ -61,6 +69,18 @@ export interface TopupLookupResult {
   creditedRaw?: string;
   balanceRaw?: string;
   payer?: string;
+}
+
+export interface CreditResult {
+  balanceRaw: string;
+  /** True when this operationId was applied before and nothing was added now. */
+  duplicate?: boolean;
+}
+
+interface CreditOperation {
+  sessionId: string;
+  amountRaw: string;
+  expiresAt: number;
 }
 
 interface UsedChallengeMarker {
@@ -207,7 +227,17 @@ export interface LedgerClient {
   redeem(input: RedeemInput): Promise<RedeemResult>;
   isBlockClaimed(hash: string): Promise<boolean>;
   claimBlock(hash: string): Promise<{ claimed: boolean; status: number; error?: string }>;
-  credit(sessionId: string, amountRaw: string): Promise<{ balanceRaw: string }>;
+  /**
+   * Adds to a balance. With an operationId the same credit is applied once, however often it is
+   * repeated (remembered for 7 days); reusing an id for another session or amount throws.
+   */
+  credit(
+    sessionId: string,
+    amountRaw: string,
+    operationId?: string
+  ): Promise<CreditResult>;
+  /** True when credit() honours operationId. Without it a failed credit is never repeated. */
+  readonly idempotentCredit?: boolean;
   creditFromBlock(input: CreditFromBlockInput): Promise<CreditFromBlockResult>;
   debit(sessionId: string, costRaw: string): Promise<DebitResult>;
   balance(sessionId: string): Promise<{ balanceRaw: string }>;
@@ -246,7 +276,23 @@ export function failRedemptionRecord(
 ): ClaimedBlockRecord | null {
   if (!record || !challengeId || record.challengeId !== challengeId) return null;
   if (record.sessionId !== undefined || record.failedAt !== undefined) return null;
-  return { ...record, failedAt: nowSeconds };
+  return {
+    ...record,
+    failedAt: nowSeconds,
+    // Somebody is still owed a result: keep the record long enough to survive an outage.
+    ...(record.expiresAt !== undefined
+      ? {
+          expiresAt: Math.max(
+            record.expiresAt,
+            nowSeconds + FAILED_REDEMPTION_RETENTION_SECONDS
+          ),
+        }
+      : {}),
+  };
+}
+
+function isSameCredit(op: CreditOperation, sessionId: string, amountRaw: string): boolean {
+  return op.sessionId === sessionId && BigInt(op.amountRaw) === BigInt(amountRaw);
 }
 
 /** Returns the updated record, or null when this proof may not run the handler (again). */
@@ -386,7 +432,7 @@ export class Nano402Ledger implements DurableObject {
         next = { prefix, after: after ?? prefix };
         break;
       }
-      const entries = await storage.list<{ expiresAt?: number }>({
+      const entries = await storage.list<{ expiresAt?: number; redeemedAt?: number }>({
         prefix,
         limit: PRUNE_PAGE_SIZE,
         ...(after !== undefined ? { startAfter: after } : {}),
@@ -399,7 +445,9 @@ export class Nano402Ledger implements DurableObject {
           value &&
           typeof value === "object" &&
           typeof value.expiresAt === "number" &&
-          value.expiresAt < now
+          value.expiresAt < now &&
+          (prefix !== "block:" ||
+            (value.redeemedAt ?? 0) + MIN_BLOCK_RETENTION_SECONDS < now)
         ) {
           expired.push(key);
         } else {
@@ -963,21 +1011,49 @@ export class Nano402Ledger implements DurableObject {
       return res;
     }
 
-    if (url.pathname === "/credit") {
-      return this.runTxn(async (txn) => {
-        const { sessionId, amountRaw } = body;
-        if (!isNonEmptyString(sessionId) || !isNonNegativeIntString(amountRaw)) {
+    if (url.pathname === "/credit" || url.pathname === "/credit-once") {
+      const once = url.pathname === "/credit-once";
+      const res = await this.runTxn(async (txn) => {
+        const { sessionId, amountRaw, operationId } = body;
+        if (
+          !isNonEmptyString(sessionId) ||
+          !isNonNegativeIntString(amountRaw) ||
+          (once && !isNonEmptyString(operationId))
+        ) {
           return Response.json(
-            { error: "Invalid sessionId or amountRaw" },
+            { error: "Invalid sessionId, amountRaw or operationId" },
             { status: 400 }
           );
         }
         const key = `bal:${sessionId}`;
         const current = BigInt((await txn.get<string>(key)) ?? "0");
+        const opKey = `credit_op:${String(operationId)}`;
+        const earlier = once ? await txn.get<CreditOperation>(opKey) : undefined;
+        if (earlier) {
+          return isSameCredit(earlier, sessionId, amountRaw)
+            ? Response.json({ balanceRaw: current.toString(), duplicate: true })
+            : Response.json(
+                { error: "operationId was already used for another credit" },
+                { status: 409 }
+              );
+        }
         const next = current + BigInt(amountRaw);
-        await txn.put(key, next.toString());
+        await txn.put({
+          [key]: next.toString(),
+          ...(once
+            ? {
+                [opKey]: {
+                  sessionId,
+                  amountRaw,
+                  expiresAt: Math.floor(Date.now() / 1000) + CREDIT_OPERATION_TTL_SECONDS,
+                } satisfies CreditOperation,
+              }
+            : {}),
+        });
         return Response.json({ balanceRaw: next.toString() });
       });
+      if (once && res.ok) await this.ensureAlarm();
+      return res;
     }
 
     if (url.pathname === "/debit") {
@@ -1107,6 +1183,8 @@ export function createDurableObjectLedgerClient(
   name = "global"
 ): LedgerClient {
   const getStub = () => namespace.get(namespace.idFromName(name));
+  /** Operations sent to an object that cannot deduplicate them yet. Never send those twice. */
+  const unprotectedCredits = new Set<string>();
 
   const post = async (path: string, body: Record<string, unknown>) => {
     const res = await getStub().fetch(`https://ledger${path}`, {
@@ -1130,6 +1208,8 @@ export function createDurableObjectLedgerClient(
   };
 
   return {
+    idempotentCredit: true,
+
     async issueChallenge(input) {
       const { res, data } = await post("/issue-challenge", { ...input });
       if (!res.ok) {
@@ -1175,14 +1255,30 @@ export function createDurableObjectLedgerClient(
       };
     },
 
-    async credit(sessionId, amountRaw) {
-      const { res, data } = await post("/credit", { sessionId, amountRaw });
+    async credit(sessionId, amountRaw, operationId) {
+      let { res, data } = await post(operationId ? "/credit-once" : "/credit", {
+        sessionId,
+        amountRaw,
+        ...(operationId ? { operationId } : {}),
+      });
+      if (operationId && res.status === 404) {
+        // During a rollout the object may still run the previous release, which credited nothing.
+        if (unprotectedCredits.has(operationId)) {
+          throw new Error("Credit outcome is unknown and cannot be repeated safely");
+        }
+        if (unprotectedCredits.size > 1000) unprotectedCredits.clear();
+        unprotectedCredits.add(operationId);
+        ({ res, data } = await post("/credit", { sessionId, amountRaw }));
+      }
       if (!res.ok) {
         throw new Error(
           typeof data.error === "string" ? data.error : "Failed to credit session"
         );
       }
-      return { balanceRaw: String(data.balanceRaw ?? "0") };
+      return {
+        balanceRaw: String(data.balanceRaw ?? "0"),
+        ...(data.duplicate === true ? { duplicate: true } : {}),
+      };
     },
 
     async creditFromBlock(input) {
@@ -1285,6 +1381,8 @@ export async function addWallMessage(
 }
 
 export class InMemoryLedgerClient implements LedgerClient {
+  readonly idempotentCredit = true;
+  private readonly creditOperations = new Map<string, CreditOperation>();
   private readonly blocks = new Map<string, ClaimedBlockRecord>();
   private readonly challenges = new Map<string, ChallengeRecord>();
   private readonly usedChallenges = new Map<string, UsedChallengeMarker>();
@@ -1311,6 +1409,9 @@ export class InMemoryLedgerClient implements LedgerClient {
         this.blocks.delete(k);
         removed += 1;
       }
+    }
+    for (const [k, v] of this.creditOperations) {
+      if (v.expiresAt < nowSeconds) this.creditOperations.delete(k);
     }
     return removed;
   }
@@ -1529,11 +1630,29 @@ export class InMemoryLedgerClient implements LedgerClient {
     return { claimed: true, status: 200 };
   }
 
-  async credit(sessionId: string, amountRaw: string): Promise<{ balanceRaw: string }> {
+  async credit(
+    sessionId: string,
+    amountRaw: string,
+    operationId?: string
+  ): Promise<CreditResult> {
     if (!isNonEmptyString(sessionId) || !isNonNegativeIntString(amountRaw)) {
       throw new Error("Invalid sessionId or amountRaw");
     }
     const current = this.balances.get(sessionId) ?? 0n;
+    if (operationId) {
+      const earlier = this.creditOperations.get(operationId);
+      if (earlier) {
+        if (!isSameCredit(earlier, sessionId, amountRaw)) {
+          throw new Error("operationId was already used for another credit");
+        }
+        return { balanceRaw: current.toString(), duplicate: true };
+      }
+      this.creditOperations.set(operationId, {
+        sessionId,
+        amountRaw,
+        expiresAt: Math.floor(Date.now() / 1000) + CREDIT_OPERATION_TTL_SECONDS,
+      });
+    }
     const next = current + BigInt(amountRaw);
     this.balances.set(sessionId, next);
     return { balanceRaw: next.toString() };
