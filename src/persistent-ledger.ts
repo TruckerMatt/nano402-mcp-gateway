@@ -1,5 +1,5 @@
 import { existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
-import { lockLedgerFile } from "./file-lock";
+import { assertLedgerLock, lockLedgerFile } from "./file-lock";
 import {
   failRedemptionRecord,
   resumeRedemptionRecord,
@@ -234,6 +234,7 @@ export class PersistentLedgerClient implements LedgerClient {
     };
     const tmp = `${this.ledgerFile}.tmp-${process.pid}-${++this.seq}`;
     try {
+      assertLedgerLock(this.ledgerFile);
       writeFileSync(tmp, JSON.stringify(payload, null, 2), {
         encoding: "utf8",
         mode: 0o600,
