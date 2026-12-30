@@ -101,17 +101,20 @@ Codes in failed results:
 |---|---|
 | `PAYMENT_UNKNOWN` | It is not clear whether the payment was made. Repeat the same call; it does not pay again |
 | `RESULT_LOST` | The paid call most likely ran, but its answer did not arrive. Repeating it pays again |
-| `DUPLICATE_BLOCK` | The payment would have been the very block of an earlier one, because the nodes show an old state or the earlier one is not settled. Nothing was sent; try again later |
-| `WALLET_BUSY` | An earlier payment has to be cleared up first. Nothing was sent; try again later |
+| `DUPLICATE_BLOCK` | The nodes show an old state of the wallet, in which this payment would be the block of an earlier one that was made. Nothing was sent; try again in a moment |
+| `WALLET_BUSY` | No node says what became of an earlier block, or the nodes contradict each other about it. Nothing was sent; repeat the call when the RPC nodes answer again. Contradictions end by themselves 24 hours after the earlier block was signed |
 
-`nano_send` answers `repeated: true` when it reports an earlier identical payment instead of making a new one, and `confirmed: false` when only one RPC node says that it has the payment.
+**Repeat or new payment?** A `nano_send` with the same recipient and amount as an earlier one is a *repeat* if the earlier call ended with `PAYMENT_UNKNOWN`: it goes on with that payment and answers `repeated: true`. It is a *new payment* if the earlier one was reported as `sent: true`, or if it was signed over 24 hours ago and the nodes do not have it.
+
+Further fields in results: `confirmed: false` when only one RPC node says that it has the payment; `alsoOffered` for earlier payments that this call gave to the nodes again (see below); `notSent` for earlier payments that had been reported with `confirmed: false` but turned out not to be made; `replacedNote` when the block of an earlier payment that was never made now pays for this call.
 
 ### Built-In Prompt-Injection & SSRF Guardrails
 - **Hard spend caps:** Atomic mutex + **WAL-persisted pending reservations** (`mode: 0600`) prevent concurrent race bypasses and crash-window overspending.
 - **A signed payment always counts:** once a signed block has been given to any RPC node, its amount counts towards the caps for 24 hours after it was last offered, even if every node says it refused the block. Nodes can be wrong or lie, and whoever has the block can publish it.
-- **Repeating a call does not pay twice:** if the outcome of a payment is unclear, the error has the code `PAYMENT_UNKNOWN` and the `txHash`. The same call then offers the identical block again and reports the payment once it has gone through. Nothing else is sent while an outcome is unknown. A block is not offered any more once its invoice has expired, once another block has its place, or 24 hours after it was signed. With `--ledger-file` this also works after a restart, and so do payments whose result never arrived.
-- **One node's word is not enough:** with two or more `--rpc-url`, a payment counts as made when two nodes have it, or when one has it and the others do not answer (`confirmed: false`). Before the next payment the wallet checks such blocks again and offers them to every node. If the nodes have another chain, the wallet goes on from that one.
-- **One block is one payment:** two payments with the same recipient and amount are never reported with the same hash.
+- **One call makes at most one payment:** a payment is given to the nodes only for the call that asked for it, or for a repeat of that call. If its outcome is unclear, the error has the code `PAYMENT_UNKNOWN` and the `txHash`, and the same call offers the identical block again. This ends for good when its invoice has expired, when another block has its place, when the wallet has given it up, or 24 hours after it was signed. With `--ledger-file` all of this also holds after a restart, and payments whose result never arrived are used by the next call.
+- **An unclear payment does not lock the wallet:** a different payment is signed for the same place in the account, so at most one of the two can be confirmed; both count. A new payment with the same recipient and amount would be the very same block, so it takes that block over: the earlier payment gives it up in the same write to the ledger file, and it counts once. (Until then both are reserved, so the cap needs room for both.) If the earlier payment turns out to be made, the new one gets a block of its own.
+- **One node's word is not enough:** with two or more `--rpc-url`, a payment counts as made when two nodes have it, or when one has it and the others do not answer (`confirmed: false`). Before the next payment the wallet looks such blocks up again. If a node does not have them, they are given to the nodes once more together with the next block, which is built on them, but not later than 24 hours after they were signed; the answer lists them under `alsoOffered`. If the nodes have another chain, the wallet goes on from that one and lists the lost payments under `notSent`.
+- **One block is one payment:** a hash that was reported as sent is not reported for another payment while the earlier one can still be made.
 - **Nodes are not trusted with the balance:** balance and representative come from the wallet's own last block, checked by hash and signature. Epoch (network upgrade) blocks are accepted only from the main network's epoch signers and if they change nothing. Library users on a test network set `epochSigners`.
 - **Allowlists:** `--allow-hosts` and `--allow-recipients` restrict where funds can go; add `--dry-run` to simulate payments without broadcasting.
 - **Network & origin checks:** Verifies `accepted.network`, `expiresAt`, and `resource.url` origin before signing any block.
@@ -119,7 +122,7 @@ Codes in failed results:
 
 ### If a payment stays unresolved
 
-`nano_policy_status` lists payments that were signed but not proven. They stop counting 24 hours after they were last offered. To stop counting one earlier, stop the wallet and run:
+`nano_policy_status` lists payments that were signed but not proven; `givenUp: true` means that the wallet never offers the block again. They stop counting 24 hours after they were last offered. To stop counting one earlier, stop the wallet and run:
 
 ```bash
 npx @nano402/mcp-gateway release-payment --ledger-file /path/to/agent-spend.json --hash <hash> --force
