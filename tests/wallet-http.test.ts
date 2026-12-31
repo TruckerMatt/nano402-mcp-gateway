@@ -121,9 +121,9 @@ describe("N1: tools that take longer than the wallet waits", () => {
 
 describe("N4: servers that end the connection in an unusual way", () => {
   it.each([
-    ["a protocol change", "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: x\r\n\r\n"],
-    ["no answer", ""],
-  ])("fails at once after %s", async (_name, reply) => {
+    ["a protocol change", "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: x\r\n\r\n", /change the protocol \(HTTP 101\)/],
+    ["no answer", "", /./],
+  ])("fails at once after %s", async (_name, reply, error) => {
     const server = net.createServer((socket) => {
       socket.on("error", () => {});
       socket.once("data", () => (reply ? socket.write(reply) : socket.end()));
@@ -135,6 +135,7 @@ describe("N4: servers that end the connection in an unusual way", () => {
       url: `http://127.0.0.1:${port}/`,
     });
     expect(res.isError).toBe(true);
+    expect(res.error).toMatch(error);
   });
 });
 
