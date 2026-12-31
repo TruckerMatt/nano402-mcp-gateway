@@ -1,5 +1,11 @@
 import { existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { assertLedgerLock, lockLedgerFile } from "./file-lock";
+import {
+  failRedemptionRecord,
+  resumeRedemptionRecord,
+} from "./nano402/ledger-do";
 import type {
+  CreditResult,
   ChallengeRecord,
   ClaimedBlockRecord,
   CreditFromBlockInput,
@@ -8,19 +14,64 @@ import type {
   IssueChallengeInput,
   LedgerClient,
   RedeemInput,
+  RedemptionRef,
   RedeemResult,
+  ResumeRedemptionResult,
+  TopupLookupResult,
   VerifyChallengeInput,
   VerifyChallengeResult,
 } from "./nano402/ledger-do";
 import { isValidBlockHash, normalizeNanoAddress } from "./nano402/x402";
 
 const UINT_RE = /^\d+$/;
+/** Used blocks and refund ids are kept at least this long, also those of an older release. */
+const RETENTION_SECONDS = 7 * 86_400;
+
+/** A credit that was made with an operation id. */
+interface CreditOperation {
+  sessionId: string;
+  amountRaw: string;
+  at: number;
+}
+
+function isCreditOperation(value: unknown): value is CreditOperation {
+  const op = value as Partial<CreditOperation> | null;
+  return (
+    typeof op?.sessionId === "string" &&
+    typeof op.amountRaw === "string" &&
+    UINT_RE.test(op.amountRaw) &&
+    Number.isFinite(op.at)
+  );
+}
 
 interface PersistedGatewayLedger {
   version: 1;
   sessions: Array<[string, string]>;
   claimedBlocks: Array<[string, ClaimedBlockRecord]>;
   usedChallenges: Array<[string, number]>;
+  revokedSessions?: string[];
+  creditOperations?: Array<[string, CreditOperation]>;
+}
+
+function isClaimedBlockRecord(hash: string, value: unknown): value is ClaimedBlockRecord {
+  if (!value || typeof value !== "object") return false;
+  const r = value as Partial<ClaimedBlockRecord>;
+  const optional = (v: unknown, type: "string" | "number") =>
+    v === undefined || (typeof v === type && (type !== "number" || Number.isFinite(v)));
+  return (
+    typeof r.hash === "string" &&
+    r.hash.toUpperCase() === hash.toUpperCase() &&
+    typeof r.redeemedAt === "number" &&
+    Number.isFinite(r.redeemedAt) &&
+    optional(r.payer, "string") &&
+    (r.amountRaw === undefined || (typeof r.amountRaw === "string" && UINT_RE.test(r.amountRaw))) &&
+    optional(r.resource, "string") &&
+    optional(r.challengeId, "string") &&
+    optional(r.sessionId, "string") &&
+    optional(r.expiresAt, "number") &&
+    optional(r.failedAt, "number") &&
+    optional(r.resumes, "number")
+  );
 }
 
 /**
@@ -28,18 +79,38 @@ interface PersistedGatewayLedger {
  * Survives process restarts so prepaid session balances and anti-replay persist.
  */
 export class PersistentLedgerClient implements LedgerClient {
+  readonly idempotentCredit = true;
   private readonly ledgerFile?: string;
   private readonly nowSeconds: () => number;
-  private readonly sessions = new Map<string, string>();
-  private readonly claimedBlocks = new Map<string, ClaimedBlockRecord>();
-  private readonly usedChallenges = new Map<string, number>();
-  private readonly challenges = new Map<string, ChallengeRecord>();
+  private readonly unlock?: () => void;
+  private sessions = new Map<string, string>();
+  private claimedBlocks = new Map<string, ClaimedBlockRecord>();
+  private usedChallenges = new Map<string, number>();
+  private challenges = new Map<string, ChallengeRecord>();
+  private revokedSessions = new Set<string>();
+  private creditOperations = new Map<string, CreditOperation>();
   private seq = 0;
 
   constructor(ledgerFile?: string, nowSeconds: () => number = () => Math.floor(Date.now() / 1000)) {
     this.ledgerFile = ledgerFile;
     this.nowSeconds = nowSeconds;
-    if (ledgerFile && existsSync(ledgerFile)) {
+    if (!ledgerFile) return;
+    this.unlock = lockLedgerFile(ledgerFile);
+    try {
+      this.load(ledgerFile);
+    } catch (err) {
+      this.unlock();
+      throw err;
+    }
+  }
+
+  /** Gives the ledger file free for another process. */
+  close(): void {
+    this.unlock?.();
+  }
+
+  private load(ledgerFile: string): void {
+    if (existsSync(ledgerFile)) {
       const parsed: unknown = JSON.parse(readFileSync(ledgerFile, "utf8"));
       if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
         throw new Error("Invalid gateway ledger file");
@@ -69,8 +140,7 @@ export class PersistentLedgerClient implements LedgerClient {
           entry.length !== 2 ||
           typeof entry[0] !== "string" ||
           !isValidBlockHash(entry[0]) ||
-          !entry[1] ||
-          typeof entry[1] !== "object"
+          !isClaimedBlockRecord(entry[0], entry[1])
         ) {
           throw new Error("Invalid claimedBlock entry in gateway ledger");
         }
@@ -88,12 +158,51 @@ export class PersistentLedgerClient implements LedgerClient {
         }
         this.usedChallenges.set(entry[0], entry[1]);
       }
+      const revoked: unknown = data.revokedSessions ?? [];
+      if (!Array.isArray(revoked) || revoked.some((sid) => typeof sid !== "string")) {
+        throw new Error("Invalid revokedSessions in gateway ledger");
+      }
+      this.revokedSessions = new Set(revoked as string[]);
+      const operations: unknown = data.creditOperations ?? [];
+      if (
+        !Array.isArray(operations) ||
+        operations.some(
+          (e) => !Array.isArray(e) || typeof e[0] !== "string" || !isCreditOperation(e[1])
+        )
+      ) {
+        throw new Error("Invalid creditOperations in gateway ledger");
+      }
+      this.creditOperations = new Map(operations as Array<[string, CreditOperation]>);
+    }
+  }
+
+  /** Applies a change and writes it to disk; if either fails, nothing has changed. */
+  private transact<T>(now: number, change: () => T): T {
+    const before = {
+      sessions: new Map(this.sessions),
+      claimedBlocks: new Map(this.claimedBlocks),
+      usedChallenges: new Map(this.usedChallenges),
+      challenges: new Map(this.challenges),
+      revokedSessions: new Set(this.revokedSessions),
+      creditOperations: new Map(this.creditOperations),
+    };
+    try {
+      const result = change();
+      this.save(now);
+      return result;
+    } catch (err) {
+      Object.assign(this, before);
+      throw err;
     }
   }
 
   private prune(now: number): void {
     for (const [h, rec] of this.claimedBlocks) {
-      if (typeof rec.expiresAt === "number" && rec.expiresAt > 0 && rec.expiresAt <= now) {
+      if (
+        typeof rec.expiresAt === "number" &&
+        rec.expiresAt > 0 &&
+        Math.max(rec.expiresAt, rec.redeemedAt + RETENTION_SECONDS) <= now
+      ) {
         this.claimedBlocks.delete(h);
       }
     }
@@ -101,6 +210,9 @@ export class PersistentLedgerClient implements LedgerClient {
       if (exp > 0 && exp <= now) {
         this.usedChallenges.delete(cid);
       }
+    }
+    for (const [id, op] of this.creditOperations) {
+      if (op.at + RETENTION_SECONDS <= now) this.creditOperations.delete(id);
     }
     for (const [cid, chal] of this.challenges) {
       if (chal.expiresAt + 120 <= now) {
@@ -117,9 +229,12 @@ export class PersistentLedgerClient implements LedgerClient {
       sessions: Array.from(this.sessions.entries()),
       claimedBlocks: Array.from(this.claimedBlocks.entries()),
       usedChallenges: Array.from(this.usedChallenges.entries()),
+      revokedSessions: Array.from(this.revokedSessions),
+      creditOperations: Array.from(this.creditOperations.entries()),
     };
     const tmp = `${this.ledgerFile}.tmp-${process.pid}-${++this.seq}`;
     try {
+      assertLedgerLock(this.ledgerFile);
       writeFileSync(tmp, JSON.stringify(payload, null, 2), {
         encoding: "utf8",
         mode: 0o600,
@@ -225,8 +340,6 @@ export class PersistentLedgerClient implements LedgerClient {
         if (this.usedChallenges.has(input.challengeId)) {
           return { redeemed: false, status: 409, code: "CHALLENGE_REDEEMED", error: "Challenge already redeemed" };
         }
-        const exp = (input.challengeExpiresAt ?? now + 120) + 120;
-        this.usedChallenges.set(input.challengeId, exp);
       } else {
         const chal = this.challenges.get(input.challengeId);
         const check = this.checkChallenge(chal, {
@@ -245,8 +358,6 @@ export class PersistentLedgerClient implements LedgerClient {
             error: check.error,
           };
         }
-        chal.redeemed = true;
-        chal.blockHash = upper;
       }
     }
 
@@ -254,16 +365,26 @@ export class PersistentLedgerClient implements LedgerClient {
       input.blockTtlSeconds === null
         ? undefined
         : now + (input.blockTtlSeconds ?? 86_400);
-    this.claimedBlocks.set(upper, {
-      hash: upper,
-      payer: input.payer,
-      amountRaw: input.amountRaw,
-      resource: input.resource,
-      challengeId: input.challengeId,
-      redeemedAt: now,
-      expiresAt,
+    this.transact(now, () => {
+      if (input.requireChallenge !== false && input.challengeId) {
+        const stored = this.challenges.get(input.challengeId);
+        if (input.statelessChallenge) {
+          const exp = (input.challengeExpiresAt ?? now + 120) + 120;
+          this.usedChallenges.set(input.challengeId, exp);
+        } else if (stored) {
+          this.challenges.set(input.challengeId, { ...stored, redeemed: true, blockHash: upper });
+        }
+      }
+      this.claimedBlocks.set(upper, {
+        hash: upper,
+        payer: input.payer,
+        amountRaw: input.amountRaw,
+        resource: input.resource,
+        challengeId: input.challengeId,
+        redeemedAt: now,
+        expiresAt,
+      });
     });
-    this.save(now);
     return { redeemed: true, status: 200, hash: upper };
   }
 
@@ -276,19 +397,34 @@ export class PersistentLedgerClient implements LedgerClient {
     if (this.claimedBlocks.has(upper)) {
       return { claimed: false, status: 409, error: "Block already redeemed" };
     }
-    this.claimedBlocks.set(upper, { hash: upper, redeemedAt: now });
-    this.save(now);
+    this.transact(now, () => {
+      this.claimedBlocks.set(upper, { hash: upper, redeemedAt: now });
+    });
     return { claimed: true, status: 200 };
   }
 
-  async credit(sessionId: string, amountRaw: string): Promise<{ balanceRaw: string }> {
+  async credit(
+    sessionId: string,
+    amountRaw: string,
+    operationId?: string
+  ): Promise<CreditResult> {
     if (!UINT_RE.test(amountRaw)) {
       throw new Error("Invalid amountRaw (expected non-negative integer string)");
     }
-    const prev = BigInt(this.sessions.get(sessionId) ?? "0");
-    const next = (prev + BigInt(amountRaw)).toString();
-    this.sessions.set(sessionId, next);
-    this.save(this.nowSeconds());
+    const balance = this.sessions.get(sessionId) ?? "0";
+    const earlier = operationId ? this.creditOperations.get(operationId) : undefined;
+    if (earlier) {
+      if (earlier.sessionId !== sessionId || earlier.amountRaw !== amountRaw) {
+        throw new Error("operationId was already used for another credit");
+      }
+      return { balanceRaw: balance, duplicate: true };
+    }
+    const now = this.nowSeconds();
+    const next = (BigInt(balance) + BigInt(amountRaw)).toString();
+    this.transact(now, () => {
+      this.sessions.set(sessionId, next);
+      if (operationId) this.creditOperations.set(operationId, { sessionId, amountRaw, at: now });
+    });
     return { balanceRaw: next };
   }
 
@@ -308,23 +444,28 @@ export class PersistentLedgerClient implements LedgerClient {
       if (this.usedChallenges.has(input.intentId)) {
         return { credited: false, status: 409, code: "INTENT_REDEEMED", error: "Top-up intent already used" };
       }
-      this.usedChallenges.set(input.intentId, (input.intentExpiresAt ?? now + 300) + 120);
     }
     const expiresAt =
       input.blockTtlSeconds === null
         ? undefined
         : now + (input.blockTtlSeconds ?? 86_400);
-    this.claimedBlocks.set(upper, {
-      hash: upper,
-      payer: input.payer,
-      amountRaw: input.amountRaw,
-      redeemedAt: now,
-      expiresAt,
-    });
     const prev = BigInt(this.sessions.get(input.sessionId) ?? "0");
     const balanceRaw = (prev + BigInt(input.amountRaw)).toString();
-    this.sessions.set(input.sessionId, balanceRaw);
-    this.save(now);
+    this.transact(now, () => {
+      if (input.intentId) {
+        this.usedChallenges.set(input.intentId, (input.intentExpiresAt ?? now + 300) + 120);
+      }
+      this.claimedBlocks.set(upper, {
+        hash: upper,
+        payer: input.payer,
+        amountRaw: input.amountRaw,
+        challengeId: input.intentId,
+        sessionId: input.sessionId,
+        redeemedAt: now,
+        expiresAt,
+      });
+      this.sessions.set(input.sessionId, balanceRaw);
+    });
     return {
       credited: true,
       status: 200,
@@ -345,17 +486,68 @@ export class PersistentLedgerClient implements LedgerClient {
       };
     }
     const prev = BigInt(this.sessions.get(sessionId) ?? "0");
+    if (this.revokedSessions.has(sessionId)) {
+      return { ok: false, status: 401, balanceRaw: prev.toString(), error: "Session revoked" };
+    }
     const cost = BigInt(costRaw);
     if (prev < cost) {
       return { ok: false, status: 402, balanceRaw: prev.toString(), error: "Insufficient session balance" };
     }
     const next = (prev - cost).toString();
-    this.sessions.set(sessionId, next);
-    this.save(this.nowSeconds());
+    this.transact(this.nowSeconds(), () => this.sessions.set(sessionId, next));
     return { ok: true, status: 200, balanceRaw: next };
   }
 
   async balance(sessionId: string): Promise<{ balanceRaw: string }> {
     return { balanceRaw: this.sessions.get(sessionId) ?? "0" };
+  }
+
+  async markRedemptionFailed(input: RedemptionRef): Promise<{ marked: boolean }> {
+    const now = this.nowSeconds();
+    const key = input.hash.toUpperCase();
+    const failed = failRedemptionRecord(
+      this.claimedBlocks.get(key) ?? null,
+      input.challengeId,
+      now
+    );
+    if (failed) this.transact(now, () => this.claimedBlocks.set(key, failed));
+    return { marked: failed !== null };
+  }
+
+  async resumeRedemption(
+    input: RedemptionRef & { resource: string }
+  ): Promise<ResumeRedemptionResult> {
+    const key = input.hash.toUpperCase();
+    const resumed = resumeRedemptionRecord(
+      this.claimedBlocks.get(key) ?? null,
+      input.challengeId,
+      input.resource
+    );
+    if (!resumed) return { resumed: false };
+    this.transact(this.nowSeconds(), () => this.claimedBlocks.set(key, resumed));
+    return { resumed: true, payer: resumed.payer, amountRaw: resumed.amountRaw };
+  }
+
+  async findTopup(input: RedemptionRef): Promise<TopupLookupResult> {
+    const record = this.claimedBlocks.get(input.hash.toUpperCase());
+    if (!record?.sessionId || !input.challengeId || record.challengeId !== input.challengeId) {
+      return { found: false };
+    }
+    return {
+      found: true,
+      sessionId: record.sessionId,
+      creditedRaw: record.amountRaw,
+      balanceRaw: this.sessions.get(record.sessionId) ?? "0",
+      payer: record.payer,
+    };
+  }
+
+  async revokeSession(sessionId: string): Promise<void> {
+    if (!sessionId.trim()) throw new Error("Invalid sessionId");
+    this.transact(this.nowSeconds(), () => this.revokedSessions.add(sessionId));
+  }
+
+  async isSessionRevoked(sessionId: string): Promise<boolean> {
+    return this.revokedSessions.has(sessionId);
   }
 }

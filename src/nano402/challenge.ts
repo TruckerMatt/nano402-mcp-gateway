@@ -15,14 +15,33 @@ export interface StatelessChallengePayload {
   exp: number; // unix seconds
   ex: boolean; // true if exact amount match is required
   sid?: string; // optional bound sessionId for top-up intents
+  /** Site that issued the token. Another site with the same secret and address refuses it. */
+  aud?: string;
+  /** Set by signChallengeToken. Tokens without it come from releases before the late grace. */
+  v?: number;
 }
 
+/**
+ * Only tokens of this version may be used after they expired. Older releases forgot a redeemed
+ * block after one hour, so an expired token of theirs may have been used already with no trace.
+ */
+export const CHALLENGE_TOKEN_VERSION = 2;
+
 export interface VerifyChallengeTokenExpected {
-  resource: string;
+  /** Omit to accept a token for any resource (read-only lookups only, never redemption). */
+  resource?: string;
   payTo: string;
   network: NanoNetwork;
   nowSeconds: number;
+  /** Extra time after expiry. Ignored for tokens older than CHALLENGE_TOKEN_VERSION. */
   graceSeconds?: number;
+  /**
+   * Accept an expired token of any age. Only for finding a payment that is already recorded,
+   * never for accepting a new one.
+   */
+  ignoreExpiry?: boolean;
+  /** Refuse tokens that were issued for another site. */
+  audience?: string;
   minAmountRaw?: bigint;
   clockSkewSeconds?: number;
 }
@@ -39,13 +58,27 @@ export type VerifyChallengeTokenResult =
       error: string;
     };
 
-export type UniqueInvoiceMode = "raw" | "wallet";
+/**
+ * How invoice amounts are made unique. Only "raw" (a random 1..10^15 raw offset) exists: the old
+ * "wallet" mode had 99 possible offsets, so amounts could be guessed and payments stolen.
+ */
+export type UniqueInvoiceMode = "raw";
+
+/** Throws for the removed "wallet" mode instead of silently changing what a config means. */
+export function assertUniqueInvoiceMode(mode: unknown): asserts mode is UniqueInvoiceMode {
+  if (mode !== "raw") {
+    throw new Error(
+      `Unsupported uniqueInvoiceMode "${String(mode)}": only "raw" is available. The "wallet" mode was removed because its 99 possible amounts let one payer claim another payer's payment.`
+    );
+  }
+}
+
+/** Largest offset that a unique invoice amount can add to the base price. */
+export const MAX_INVOICE_OFFSET_RAW = 10n ** 15n;
 
 const STRICT_B64URL_RE = /^[A-Za-z0-9_-]+$/;
 const UNSIGNED_INT_RE = /^\d+$/;
-const MAX_OFFSET = 10n ** 15n; // <= 0.000000000000001 XNO (economically negligible, collision-resistant)
-const WALLET_OFFSET_UNIT = 10n ** 24n; // 0.000001 XNO (6 decimals — preserved by Natrium/Nault/Nautilus/Cake)
-const WALLET_MAX_STEPS = 99n; // 0.000001..0.000099 XNO
+const UINT128_MAX = (1n << 128n) - 1n;
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder("utf-8", { fatal: true });
 
@@ -81,14 +114,14 @@ export function generateUniqueInvoiceAmount(
   if (baseRaw < 0n) {
     throw new Error("baseRaw must be non-negative");
   }
+  assertUniqueInvoiceMode(mode);
+  if (baseRaw + MAX_INVOICE_OFFSET_RAW > UINT128_MAX) {
+    throw new Error("baseRaw is too large");
+  }
   const buf = new Uint32Array(2);
   crypto.getRandomValues(buf);
   const rand = (BigInt(buf[0]) << 32n) | BigInt(buf[1]); // uniform in [0, 2^64 - 1]
-  if (mode === "wallet") {
-    const step = (rand % WALLET_MAX_STEPS) + 1n; // in [1, 99]
-    return baseRaw + step * WALLET_OFFSET_UNIT;
-  }
-  const offset = (rand % MAX_OFFSET) + 1n; // in [1, 10^15]
+  const offset = (rand % MAX_INVOICE_OFFSET_RAW) + 1n; // in [1, 10^15]
   return baseRaw + offset;
 }
 
@@ -100,7 +133,7 @@ export async function signChallengeToken(
     throw new Error("secret must be a non-empty string");
   }
   const payloadB64 = encodeBytesToBase64Url(
-    textEncoder.encode(JSON.stringify(payload))
+    textEncoder.encode(JSON.stringify({ ...payload, v: CHALLENGE_TOKEN_VERSION }))
   );
   const key = await importChallengeKey(secret);
   const sig = await crypto.subtle.sign(
@@ -200,7 +233,9 @@ export async function verifyChallengeToken(
     !Number.isFinite(payload.exp) ||
     typeof payload.ex !== "boolean" ||
     (payload.sid !== undefined &&
-      (typeof payload.sid !== "string" || payload.sid.trim().length === 0))
+      (typeof payload.sid !== "string" || payload.sid.trim().length === 0)) ||
+    (payload.aud !== undefined && typeof payload.aud !== "string") ||
+    (payload.v !== undefined && typeof payload.v !== "number")
   ) {
     return {
       valid: false,
@@ -220,8 +255,9 @@ export async function verifyChallengeToken(
     };
   }
 
-  const graceSeconds = expected.graceSeconds ?? 0;
-  if (expected.nowSeconds >= payload.exp + graceSeconds) {
+  const isCurrentVersion = (payload.v ?? 1) >= CHALLENGE_TOKEN_VERSION;
+  const graceSeconds = isCurrentVersion ? (expected.graceSeconds ?? 0) : 0;
+  if (!expected.ignoreExpiry && expected.nowSeconds >= payload.exp + graceSeconds) {
     return {
       valid: false,
       status: 402,
@@ -231,9 +267,13 @@ export async function verifyChallengeToken(
   }
 
   if (
-    payload.r !== expected.resource ||
+    (expected.resource !== undefined && payload.r !== expected.resource) ||
     normalizeNanoAddress(payload.p) !== normalizeNanoAddress(expected.payTo) ||
-    payload.n !== expected.network
+    payload.n !== expected.network ||
+    // A current token without a site was issued by a server that does not bind its tokens.
+    (expected.audience !== undefined &&
+      (isCurrentVersion || payload.aud !== undefined) &&
+      payload.aud !== expected.audience)
   ) {
     return {
       valid: false,

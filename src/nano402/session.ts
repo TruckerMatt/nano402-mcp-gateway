@@ -15,11 +15,36 @@ export interface VerifySessionTokenOptions {
   nowSeconds?: number;
   requireExp?: boolean;
   clockSkewSeconds?: number;
+  /** Also accept a correctly signed token that expired less than this long ago (renewal only). */
+  expiredGraceSeconds?: number;
 }
 
 export type VerifySessionTokenResult =
   | { valid: true; payload: SessionTokenPayload }
   | { valid: false; error: string };
+
+const PLACEHOLDER_SECRET_RE =
+  /change[-_ ]?(?:me|this)|replace[-_ ]?(?:me|this|with)|insert[-_ ]|your[-_ ]|placeholder|example|<[^>]*>|(?:^|[-_ ])(?:dev|test|local|demo|sample|dummy|default|random|super)[-_ ]?secret|^secret/i;
+
+/** Shorter secrets can be guessed offline from a single token. */
+export const MIN_SECRET_LENGTH = 16;
+
+/**
+ * True when a configured secret must be refused: an example value, a word anyone would try, or
+ * something shorter than MIN_SECRET_LENGTH. It catches common mistakes, it cannot prove that a
+ * secret is random. An unset or empty secret is not "placeholder"; callers handle that case.
+ */
+export function isPlaceholderSecret(secret: string | undefined): boolean {
+  if (!secret) return false;
+  return (
+    secret.trim().length < MIN_SECRET_LENGTH ||
+    new Set(secret).size < 6 ||
+    PLACEHOLDER_SECRET_RE.test(secret)
+  );
+}
+
+export const PLACEHOLDER_SECRET_ERROR =
+  "Server misconfigured: SESSION_SECRET or CHALLENGE_SECRET is an example value or shorter than 16 characters. Set a random one, for example the output of: openssl rand -hex 32";
 
 const DEFAULT_SESSION_TTL_SECONDS = 86_400;
 const STRICT_B64URL_RE = /^[A-Za-z0-9_-]+$/;
@@ -182,7 +207,7 @@ export async function verifySessionToken(
     if (typeof payload.exp !== "number" || !Number.isFinite(payload.exp)) {
       return { valid: false, error: "Invalid session token exp claim" };
     }
-    if (now >= payload.exp) {
+    if (now >= payload.exp + Math.max(0, options.expiredGraceSeconds ?? 0)) {
       return { valid: false, error: "Session token expired" };
     }
   }
