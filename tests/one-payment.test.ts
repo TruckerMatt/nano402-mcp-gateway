@@ -410,6 +410,7 @@ describe("an unknown nano_send that is repeated after more than 24 hours", () =>
       const { nano, t, txHash } = await lost(72, true, landed);
       expect(t.counted()).toBe(0n);
       expect(t.policy.noteOffer(txHash)).toBe(false);
+      expect(t.policy.signedPayments()).toEqual([]); // so a restart does not build on it
       expect(t.policy.getStatus().unresolvedPayments).toMatchObject([
         { txHash, status: "unknown", countsTowardsCap: false },
       ]);
@@ -476,6 +477,16 @@ describe("an unknown nano_send that is repeated after more than 24 hours", () =>
       expect(await t.send("0.5")).toMatchObject({ sent: true, repeated: true, hash: txHash });
       expect(spent(nano)).toBe(xnoToRaw("0.5"));
     }
+  });
+
+  it("is not kept for an invoice, because a repeated call gets a new one", async () => {
+    const nano = opened();
+    const t = start(undefined, { a: nano });
+    nano.before = losesBlocks;
+    await callTool(t.server, "nano_call_paid_mcp", tool);
+    expect(t.policy.getStatus().unresolvedPayments).toHaveLength(1);
+    clock.now += 24 * HOUR + 1;
+    expect(t.policy.getStatus().unresolvedPayments).toEqual([]);
   });
 
   it("is never dropped to save space: at the limit new payments are refused", async () => {
