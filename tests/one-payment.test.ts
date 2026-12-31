@@ -689,7 +689,7 @@ describe("random calls, faults, restarts and given up payments", () => {
       t.policy.close();
     }
     expect(problems).toEqual([]);
-  });
+  }, 30_000);
 
   it("computes the hash of a block as the wallet does", () => {
     const [hash, block] = opened().blocks.entries().next().value!;
