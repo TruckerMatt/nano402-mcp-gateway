@@ -14,6 +14,8 @@ import {
 } from "./nano402/x402";
 
 const DAY_MS = 24 * 60 * 60 * 1000;
+/** Payments with an open answer that are remembered at most. No more are made then; none is dropped. */
+const MAX_UNREPORTED = 1000;
 
 export interface SpendRecord {
   id: string;
@@ -249,7 +251,10 @@ export class AgentSpendPolicy {
   private readonly ledgerFile?: string;
   private readonly nowMs: () => number;
   private readonly unlock?: () => void;
-  /** Everything reserved, signed or paid in the last 24 hours, by record id. All of it counts. */
+  /**
+   * Everything reserved, signed or paid in the last 24 hours, by record id. All of that counts.
+   * Older ones are kept only to recognise a repeated call; see isAwaited().
+   */
   private records = new Map<string, SpendRecord>();
   private queue: Promise<unknown> = Promise.resolve();
   private seq = 0;
@@ -334,9 +339,24 @@ export class AgentSpendPolicy {
     }
   }
 
+  /** Whether the amount counts towards the cap. */
+  private counts(record: SpendRecord): boolean {
+    return record.timestampMs >= this.nowMs() - DAY_MS;
+  }
+
+  /**
+   * Whether the caller still has to be told how this payment ended. If its call is repeated, at
+   * whatever time, it must not be paid twice, so the record stays until then. Payments of invoices
+   * are left out: a repeated call gets a new invoice.
+   */
+  private isAwaited(record: SpendRecord): boolean {
+    return record.unreported === true && record.block !== undefined && !record.invoice;
+  }
+
   private pruneOld(): void {
-    const cutoff = this.nowMs() - DAY_MS;
-    for (const [id, r] of this.records) if (r.timestampMs < cutoff) this.records.delete(id);
+    for (const [id, r] of this.records) {
+      if (!this.counts(r) && !this.isAwaited(r)) this.records.delete(id);
+    }
   }
 
   /** Changes the records and writes them to disk. If the write fails, nothing has changed. */
@@ -429,7 +449,7 @@ export class AgentSpendPolicy {
   private computeRollingSpendRaw(): bigint {
     this.pruneOld();
     let total = 0n;
-    for (const r of this.records.values()) total += BigInt(r.amountRaw);
+    for (const r of this.records.values()) if (this.counts(r)) total += BigInt(r.amountRaw);
     return total;
   }
 
@@ -484,7 +504,8 @@ export class AgentSpendPolicy {
         attachBlock: (txHash, block, purpose = {}, takesOver = false) => {
           const earlier = this.findByHash(txHash);
           const wasMade = earlier?.status === "committed" && !earlier.unconfirmed;
-          if (earlier && (wasMade || !takesOver)) {
+          // The signer no longer knows the block of an old payment after a restart.
+          if (earlier && (wasMade || (!takesOver && this.counts(earlier)))) {
             throw new DuplicateBlockError(
               `Block ${txHash} already belongs to another payment. Nothing was sent. Try again in a moment.`,
               txHash
@@ -499,8 +520,21 @@ export class AgentSpendPolicy {
             block,
             unreported: true,
           };
+          // Earlier payments of the same request are given up now, and not before: if the call had
+          // failed until here, its next repeat would still have to look for them.
+          const others = [...this.records.values()].filter((r) => r !== earlier);
+          const replaced = others.filter(
+            (r) => r.unreported && r.paymentKey !== undefined && r.paymentKey === next.paymentKey
+          );
+          const awaited = others.filter((r) => !replaced.includes(r) && this.isAwaited(r));
+          if (this.isAwaited(next) && awaited.length >= MAX_UNREPORTED) {
+            throw new Error(
+              `${MAX_UNREPORTED} earlier payments have an unknown outcome. Nothing was sent. Repeat their calls, or release them; nano_policy_status lists them.`
+            );
+          }
           this.update((records) => {
             if (earlier) records.delete(earlier.id);
+            for (const r of replaced) records.set(r.id, this.givenUp(r));
             records.set(id, next);
           });
           latest = next;
@@ -530,7 +564,13 @@ export class AgentSpendPolicy {
   /** The signed payments of the last 24 hours, oldest first. */
   public signedPayments(): SpendRecord[] {
     this.pruneOld();
-    return [...this.records.values()].filter((r) => r.block !== undefined);
+    return [...this.records.values()].filter((r) => r.block !== undefined && this.counts(r));
+  }
+
+  /** Whether the block of this payment may still be given to a node: for 24 hours after signing. */
+  public isRecent(record: SpendRecord): boolean {
+    // Ledger files of older versions do not have the time of signing.
+    return (record.signedAtMs ?? record.timestampMs) >= this.nowMs() - DAY_MS;
   }
 
   /**
@@ -542,9 +582,8 @@ export class AgentSpendPolicy {
     const record = this.findByHash(txHash);
     if (!record) return false;
     if (record.status !== "committed" && !record.unreported && !record.retracted) return false;
-    // Ledger files of older versions do not have the time of signing.
+    if (!this.isRecent(record)) return false;
     const signedAtMs = record.signedAtMs ?? record.timestampMs;
-    if (signedAtMs < this.nowMs() - DAY_MS) return false;
     this.update((records) =>
       records.set(record.id, { ...record, signedAtMs, timestampMs: this.nowMs() })
     );
@@ -570,14 +609,19 @@ export class AgentSpendPolicy {
         unconfirmed: (outcome === "accepted" && !confirmed) || undefined,
         retracted: (outcome !== "accepted" && (wasMade || record.retracted)) || undefined,
         // Learning something does not make it count longer; being made just now does.
-        timestampMs: outcome === "accepted" && !wasMade ? this.nowMs() : record.timestampMs,
+        timestampMs:
+          outcome === "accepted" && !wasMade && this.counts(record) ? this.nowMs() : record.timestampMs,
       })
     );
   }
 
-  /** The payment signed for an earlier, identical request whose success was never reported. */
+  /**
+   * The payment signed for an earlier, identical request whose success was never reported, however
+   * long ago that was.
+   */
   public findUnreported(paymentKey: string): SpendRecord | undefined {
-    return this.signedPayments()
+    this.pruneOld();
+    return [...this.records.values()]
       .reverse()
       .find((r) => r.unreported === true && r.paymentKey === paymentKey);
   }
@@ -591,8 +635,11 @@ export class AgentSpendPolicy {
     const record = this.findByHash(txHash);
     if (!record?.unreported) return;
     if (paymentKey !== undefined && record.paymentKey !== paymentKey) return;
-    const { unreported: _unreported, invoice: _invoice, ...rest } = record;
-    this.update((records) => records.set(record.id, rest));
+    this.update((records) => records.set(record.id, this.givenUp(record)));
+  }
+
+  private givenUp({ unreported: _unreported, invoice: _invoice, ...rest }: SpendRecord): SpendRecord {
+    return rest;
   }
 
   /**
@@ -610,7 +657,7 @@ export class AgentSpendPolicy {
       throw new Error("Releasing a signed payment can break the spend caps; it needs force: true");
     }
     const record = this.findByHash(txHash);
-    if (!record) throw new Error(`No payment ${txHash} in the last 24 hours`);
+    if (!record) throw new Error(`No payment ${txHash} in the last 24 hours, and no older one with an unknown outcome`);
     if (record.status === "committed" && !(record.unconfirmed && options.unconfirmed)) {
       throw new Error(
         `Payment ${txHash} was made and cannot be released${
@@ -625,11 +672,11 @@ export class AgentSpendPolicy {
   public getStatus() {
     this.pruneOld();
     const all = [...this.records.values()];
-    const paid = all.filter((r) => (r.status ?? "committed") === "committed");
+    const paid = all.filter((r) => this.counts(r) && (r.status ?? "committed") === "committed");
     const open = all.filter((r) => !paid.includes(r));
     const sum = (list: SpendRecord[]) => list.reduce((n, r) => n + BigInt(r.amountRaw), 0n);
     const spent = sum(paid);
-    const reserved = sum(open);
+    const reserved = sum(open.filter((r) => this.counts(r)));
     const remaining =
       this.maxPerDayRaw > spent + reserved ? this.maxPerDayRaw - spent - reserved : 0n;
 
@@ -643,14 +690,23 @@ export class AgentSpendPolicy {
       dryRun: this.dryRun,
       allowedHosts: Array.from(this.allowedHosts),
       allowedRecipients: Array.from(this.allowedRecipients),
-      /** Signed, but not proven to be paid. They count towards the cap all the same. */
+      /**
+       * Signed, but not proven to be paid. They count towards the cap for 24 hours. After that they
+       * are listed until their call is repeated.
+       */
       unresolvedPayments: open
         .filter((r) => r.block !== undefined)
         .map((r) => ({
           txHash: r.txHash,
           amountXno: rawToXno(r.amountRaw),
           to: r.to,
-          status: r.status === "refused" ? "refused by the nodes, still counted" : "unknown",
+          status:
+            r.status === "committed"
+              ? "made, but its call was never answered"
+              : r.status === "refused"
+                ? `refused by the nodes${this.counts(r) ? ", still counted" : ""}`
+                : "unknown",
+          ...(this.counts(r) ? {} : { countsTowardsCap: false }),
           ...(r.retracted ? { hadBeenReportedAsSent: true } : r.unreported ? {} : { givenUp: true }),
         })),
       recentSpends: paid.slice(-10).reverse().map((e) => ({

@@ -19,6 +19,8 @@ const START = xnoToRaw("100");
 const HOUR = 3600;
 const ONE = "http://a.test";
 const TWO = "http://a.test,http://b.test";
+/** For the random tests: they take seconds, and much longer on a slow machine. No limit for longer runs. */
+const LONG = process.env.FUZZ_SEEDS ? 0 : 60_000;
 
 const cleanups: Array<() => unknown> = [];
 afterEach(async () => {
@@ -331,6 +333,233 @@ describe("a lost payment and a new one", () => {
   });
 });
 
+describe("an unknown nano_send that is repeated after more than 24 hours", () => {
+  const LATER = [24.1, 72, 720];
+  const CASES = LATER.flatMap((h) => [false, true].map((restart) => [h, restart] as const));
+
+  /** Sends 0.5 without getting an answer, tries once more after 23 hours, and lets time pass. */
+  async function lost(hours: number, restart: boolean, landed: boolean, change = (_r: any) => {}, rpcUrl = ONE) {
+    const nano = opened();
+    const ledgerFile = tempLedger();
+    const nodes = { a: nano, b: nano };
+    let t = start(ledgerFile, nodes, rpcUrl);
+    nano.before = losesBlocks;
+    const { txHash } = await t.send("0.5");
+    if (landed) nano.publish(nano.offered.get(txHash)!);
+    nano.before = () => "drop";
+    const reopen = () => {
+      t.policy.close();
+      const { entries } = JSON.parse(readFileSync(ledgerFile, "utf8"));
+      entries.forEach(change);
+      writeFileSync(ledgerFile, JSON.stringify({ version: 1, entries }));
+      t = start(ledgerFile, nodes, rpcUrl);
+    };
+    if (restart) reopen();
+    clock.now += 23 * HOUR;
+    expect(await t.send("0.5")).toMatchObject({ code: "PAYMENT_UNKNOWN", txHash });
+    clock.now += (hours - 23) * HOUR;
+    if (restart) reopen();
+    nano.offered.clear();
+    return { nano, t, txHash: txHash as string, ledgerFile };
+  }
+
+  it.each(CASES)("is reported if it was made (%s h, restart: %s)", async (hours, restart) => {
+    const { nano, t, txHash } = await lost(hours, restart, true);
+    expect(await t.send("0.5")).toMatchObject({ isError: true, code: "WALLET_BUSY", earlierTxHash: txHash });
+    nano.before = works;
+    expect(await t.send("0.5")).toMatchObject({ sent: true, repeated: true, hash: txHash });
+    expect(nano.offered.size).toBe(0);
+    expect(spent(nano)).toBe(xnoToRaw("0.5"));
+    // Now it has been reported, so the next call is a new payment.
+    const next = await t.send("0.5");
+    expect(next).toMatchObject({ sent: true });
+    expect(next.repeated).toBeUndefined();
+    expect(spent(nano)).toBe(xnoToRaw("1"));
+  });
+
+  it.each(CASES)("is paid once if it was not made (%s h, restart: %s)", async (hours, restart) => {
+    const { nano, t, txHash } = await lost(hours, restart, false);
+    expect(await t.send("0.5")).toMatchObject({ isError: true, code: "WALLET_BUSY", earlierTxHash: txHash });
+    expect(nano.offered.size).toBe(0);
+    nano.before = works;
+    const sent = await t.send("0.5");
+    expect(sent).toMatchObject({ sent: true });
+    expect(sent.repeated).toBeUndefined();
+    expect(spent(nano)).toBe(xnoToRaw("0.5"));
+    expect(t.counted()).toBe(xnoToRaw("0.5"));
+    expect(t.policy.getStatus().unresolvedPayments).toEqual([]);
+  });
+
+  it.each([
+    ["95d150c", (_r: any) => {}],
+    ["f861265", (r: any) => void delete r.signedAtMs],
+  ])("is found in a ledger file of %s", async (_version, change) => {
+    for (const landed of [true, false]) {
+      const { nano, t, txHash } = await lost(72, true, landed, change);
+      nano.before = works;
+      const sent = await t.send("0.5");
+      expect(sent).toMatchObject({ sent: true });
+      expect(sent.repeated).toBe(landed || undefined);
+      if (landed) expect(sent.hash).toBe(txHash);
+      expect(spent(nano)).toBe(xnoToRaw("0.5"));
+    }
+  });
+
+  it("is listed, does not count and is never offered, while other calls go on", async () => {
+    for (const landed of [true, false]) {
+      const { nano, t, txHash } = await lost(72, true, landed);
+      expect(t.counted()).toBe(0n);
+      expect(t.policy.noteOffer(txHash)).toBe(false);
+      expect(t.policy.signedPayments()).toEqual([]); // so a restart does not build on it
+      expect(t.policy.getStatus().unresolvedPayments).toMatchObject([
+        { txHash, status: "unknown", countsTowardsCap: false },
+      ]);
+      nano.before = works;
+      const other = await t.send("0.25", OTHER);
+      expect(other).toMatchObject({ sent: true });
+      expect([...nano.offered.keys()]).toEqual([other.hash]);
+      expect(t.counted()).toBe(xnoToRaw("0.25"));
+      expect(t.policy.getStatus().unresolvedPayments).toHaveLength(1);
+      const again = await t.send("0.5");
+      expect(again.repeated).toBe(landed || undefined);
+      expect(spent(nano)).toBe(xnoToRaw("0.75"));
+    }
+  });
+
+  it("is remembered when another call found out that it was made", async () => {
+    const { nano, t, txHash } = await lost(72, false, true);
+    nano.before = works;
+    await t.send("0.25", OTHER);
+    expect(t.policy.getStatus().unresolvedPayments).toMatchObject([
+      { txHash, status: "made, but its call was never answered" },
+    ]);
+    expect(t.counted()).toBe(xnoToRaw("0.25"));
+    clock.now += 48 * HOUR;
+    expect(await t.send("0.5")).toMatchObject({ sent: true, repeated: true, hash: txHash });
+    expect(spent(nano)).toBe(xnoToRaw("0.75"));
+  });
+
+  it("gives its block to a paid call after a restart", async () => {
+    const { nano, t, txHash } = await lost(72, true, false);
+    nano.before = works;
+    const paid = await callTool(t.server, "nano_call_paid_mcp", tool);
+    expect(paid).toMatchObject({ paid: true, txHash });
+    expect(paid.replacedNote).toMatch(/nano_send/);
+    const sent = await t.send("0.5");
+    expect(sent.repeated).toBeUndefined();
+    expect(nano.processed).toEqual([txHash, sent.hash]);
+  });
+
+  it("waits while two nodes contradict each other, or only one of them says no", async () => {
+    const { nano, t, txHash } = await lost(72, true, true, undefined, TWO);
+    for (const answer of [{ error: "Block not found" }, "drop"] as const) {
+      for (const other of [undefined, "drop"] as const) {
+        if (answer === "drop" && other === undefined) continue; // one yes and one silent: made
+        nano.before = (body, url) =>
+          body.hash !== txHash ? undefined : url.includes("a.test") ? answer : other;
+        expect(await t.send("0.5")).toMatchObject({ code: "WALLET_BUSY", earlierTxHash: txHash });
+      }
+    }
+    nano.before = works;
+    expect(await t.send("0.5")).toMatchObject({ repeated: true, confirmed: true, hash: txHash });
+    expect(spent(nano)).toBe(xnoToRaw("0.5"));
+  });
+
+  it("is still looked for after a repeated call that failed", async () => {
+    for (const hours of [24.1, 72]) {
+      const { nano, t, txHash } = await lost(hours, false, false);
+      // No node has it, but the new payment cannot be made either.
+      nano.before = (body) => (body.action === "work_generate" ? "drop" : undefined);
+      expect((await t.send("0.5")).isError).toBe(true);
+      nano.before = works;
+      // Whoever has the block publishes it.
+      nano.publish((t.signer as any).offered.get(txHash).block);
+      expect(await t.send("0.5")).toMatchObject({ sent: true, repeated: true, hash: txHash });
+      expect(spent(nano)).toBe(xnoToRaw("0.5"));
+    }
+  });
+
+  it("is not kept for an invoice, because a repeated call gets a new one", async () => {
+    const nano = opened();
+    const t = start(undefined, { a: nano });
+    nano.before = losesBlocks;
+    await callTool(t.server, "nano_call_paid_mcp", tool);
+    expect(t.policy.getStatus().unresolvedPayments).toHaveLength(1);
+    clock.now += 24 * HOUR + 1;
+    expect(t.policy.getStatus().unresolvedPayments).toEqual([]);
+  });
+
+  it("is never dropped to save space: at the limit new payments are refused", async () => {
+    const { nano, t, ledgerFile, txHash } = await lost(72, true, true);
+    t.policy.close();
+    const { entries } = JSON.parse(readFileSync(ledgerFile, "utf8"));
+    const fill = Array.from({ length: 999 }, (_, i) => ({ ...entries[0], id: `x${i}`, paymentKey: `x${i}` }));
+    writeFileSync(ledgerFile, JSON.stringify({ version: 1, entries: [...entries, ...fill] }));
+    const full = start(ledgerFile, { a: nano });
+    nano.before = works;
+    nano.offered.clear();
+    expect((await full.send("0.25")).error).toMatch(/1000 earlier payments have an unknown outcome/);
+    expect(nano.offered.size).toBe(0);
+    expect(full.counted()).toBe(0n);
+    expect(await full.send("0.5")).toMatchObject({ repeated: true, hash: txHash });
+    expect(await full.send("0.25")).toMatchObject({ sent: true });
+  });
+});
+
+describe("details of a payment", () => {
+  it("settles an earlier identical payment that a node only shows when it is asked for", async () => {
+    const nano = opened();
+    const t = start(undefined, { a: nano });
+    const frontier = nano.frontier(AGENT);
+    nano.before = (body) => (body.block ? { error: "Bad signature" } : undefined);
+    const { txHash } = await callTool(t.server, "nano_call_paid_mcp", tool);
+    nano.publish(nano.offered.get(txHash)!);
+    nano.before = (body) => (body.action === "account_info" ? { frontier } : undefined);
+    const sent = await t.send("0.5");
+    expect(sent).toMatchObject({ sent: true });
+    expect(nano.processed).toEqual([txHash, sent.hash]);
+  });
+
+  it("does not take over a block while no node says whether it was made", async () => {
+    const nano = opened();
+    const t = start(undefined, { a: nano });
+    nano.before = (body) => (body.block ? { error: "Bad signature" } : undefined);
+    const { txHash } = await callTool(t.server, "nano_call_paid_mcp", tool);
+    nano.before = (body) => (body.hash === txHash ? "drop" : undefined);
+    nano.offered.clear();
+    expect(await t.send("0.5")).toMatchObject({ code: "WALLET_BUSY", earlierTxHash: txHash });
+    expect(nano.offered.size).toBe(0);
+  });
+
+  it("is not offered after the end of its invoice, also without a restart", async () => {
+    const nano = opened();
+    const t = start(undefined, { a: nano });
+    nano.before = losesBlocks;
+    await callTool(t.server, "nano_call_paid_mcp", tool);
+    const { paymentKey, invoice } = t.policy.signedPayments()[0];
+    clock.now = invoice!.accepted.extra!.expiresAt!;
+    nano.before = works;
+    nano.offered.clear();
+    await expect(t.signer.recallPayment(paymentKey!)).rejects.toThrow(/invoice has expired/);
+    expect(nano.offered.size).toBe(0);
+  });
+
+  it("warns against repeating a call to confirm its payment", async () => {
+    const t = start(undefined, { a: opened() });
+    const sent = await t.send("0.5");
+    expect(sent).toMatchObject({ sent: true, confirmed: false });
+    expect(sent.confirmationNote).toMatch(/Do not repeat the call.*nano_policy_status/);
+  });
+
+  it("has a code for a balance that is too low", async () => {
+    const nano = new FakeNano();
+    nano.open(AGENT_SEED, xnoToRaw("0.4"));
+    const t = start(undefined, { a: nano });
+    expect(await t.send("0.5")).toMatchObject({ isError: true, code: "INSUFFICIENT_BALANCE" });
+    expect(t.counted()).toBe(0n);
+  });
+});
+
 describe("a crash during the handover of a block", () => {
   it("never leaves a block with two payments or with none", async () => {
     const nano = opened();
@@ -614,10 +843,16 @@ describe("random calls, faults, restarts and given up payments", () => {
   // Set FUZZ_SEEDS for a longer run. The listed seeds once found a mistake.
   const SEEDS = FUZZ_SEEDS
     ? Array.from({ length: Number(FUZZ_SEEDS) }, (_, i) => i + 1)
-    : [1, 2, 3, 5, 8, 43, 734, 837, 842, 1092, 1564];
+    : [1, 2, 3, 5, 8, 43, 368, 416, 734, 837, 842, 1092, 1564];
 
-  it.each([ONE, TWO])("one call, one payment, with %s", async (rpcUrl) => {
+  it.each([
+    [ONE, "hours"],
+    [TWO, "hours"],
+    [ONE, "weeks"],
+    [TWO, "weeks"],
+  ])("one call, one payment, with %s, over %s", { timeout: LONG }, async (rpcUrl, span) => {
     const problems: string[] = [];
+    const [jump, jumps] = span === "weeks" ? [0.35, [25, 72, 720]] : [0.15, [1, 12, 25]];
     for (const seed of SEEDS) {
       const rand = random(seed);
       const pick = <T>(list: T[]): T => list[Math.floor(rand() * list.length)];
@@ -650,18 +885,28 @@ describe("random calls, faults, restarts and given up payments", () => {
       const ledgerFile = tempLedger();
       let t = start(ledgerFile, nodes, rpcUrl, "50");
       const receipts = new Map<string, number>();
+      /** Payments whose calls ended with PAYMENT_UNKNOWN, by recipient and amount. */
+      const unknown = new Map<string, string>();
       let seen = 0;
       for (let i = 0; i < 16; i++) {
         if (i === 12) faulty = false;
         const dice = rand();
-        if (dice < 0.15) clock.now += pick([1, 12, 25]) * HOUR;
-        else if (dice < 0.3) {
+        if (dice < jump) clock.now += pick(jumps) * HOUR;
+        else if (dice < jump + 0.15) {
           t.policy.close();
           t = start(ledgerFile, nodes, rpcUrl, "50");
         }
         const [to, amount] = [pick([MERCHANT, OTHER]), pick(["0.5", "0.25"])];
         const where = `seed ${seed}, call ${i}`;
+        const wanted = unknown.get(to + amount);
+        const wasMade = wanted !== undefined && honest.blocks.has(wanted);
         const res = await t.send(amount, to);
+        // A single node that lies can hide a payment, so there this needs an honest one.
+        if (wasMade && (!faulty || names.length > 1) && res.sent && res.hash !== wanted) {
+          problems.push(`${where}: paid again for a call whose payment ${wanted} was made`);
+        }
+        if (res.sent) unknown.delete(to + amount);
+        else if (res.code === "PAYMENT_UNKNOWN") unknown.set(to + amount, res.txHash);
         const named = new Set(((res.alsoOffered ?? []) as Array<{ txHash: string }>).map((p) => p.txHash));
         const landed = honest.processed.slice(seen);
         seen = honest.processed.length;
@@ -684,12 +929,15 @@ describe("random calls, faults, restarts and given up payments", () => {
           problems.push(`${where}: reported a payment that is not in the ledger`);
         }
         // Some callers give up for good.
-        if (!res.sent && res.txHash && rand() < 0.4) t.policy.markReported(res.txHash);
+        if (!res.sent && res.txHash && rand() < 0.4) {
+          t.policy.markReported(res.txHash);
+          unknown.delete(to + amount);
+        }
       }
       t.policy.close();
     }
     expect(problems).toEqual([]);
-  }, 30_000);
+  });
 
   it("computes the hash of a block as the wallet does", () => {
     const [hash, block] = opened().blocks.entries().next().value!;

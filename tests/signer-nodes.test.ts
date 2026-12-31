@@ -412,7 +412,7 @@ describe("random faults", () => {
     ? Array.from({ length: Number(FUZZ_SEEDS) }, (_, i) => i + 1)
     : [1, 2, 3, 4, 32, 204, 614, 908];
 
-  it.each([ONE, TWO, `${TWO},http://c.test`])("keeps the promises with %s", async (rpcUrl) => {
+  it.each([ONE, TWO, `${TWO},http://c.test`])("keeps the promises with %s", { timeout: FUZZ_SEEDS ? 0 : 60_000 }, async (rpcUrl) => {
     for (const seed of SEEDS) {
       const rand = random(seed);
       const honest = opened();

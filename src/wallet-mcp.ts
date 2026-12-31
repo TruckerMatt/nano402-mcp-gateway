@@ -20,6 +20,7 @@ import {
   AmbiguousBroadcastError,
   BroadcastRejectedError,
   DuplicateBlockError,
+  InsufficientBalanceError,
   UnresolvedPaymentError,
   paymentKeyFor,
   restorePaymentKey,
@@ -179,7 +180,7 @@ function confirmation(sent: SentBlock) {
     ? {
         confirmed: false,
         confirmationNote:
-          "Only one RPC node says that it has this payment. If it is wrong, the payment was not made; the wallet checks that before its next payment.",
+          "Only one RPC node says that it has this payment. If it is wrong, the payment was not made; the wallet checks that before its next payment. Do not repeat the call to confirm it, because that pays again: use nano_policy_status, or look up the hash.",
       }
     : { confirmed: true };
 }
@@ -223,6 +224,13 @@ function paymentErrorDetails(err: unknown): Record<string, unknown> {
       earlierTxHash: err.blockHash,
       retryable: true,
       hint: "Nothing was sent for this call, and it did not count. The hash belongs to an earlier payment.",
+    };
+  }
+  if (err instanceof InsufficientBalanceError) {
+    return {
+      code: "INSUFFICIENT_BALANCE",
+      ...(err.blockHash ? { earlierTxHash: err.blockHash } : {}),
+      hint: "Nothing was sent for this call, and it did not count.",
     };
   }
   if (!(err instanceof Nano402Error)) return {};
@@ -328,7 +336,7 @@ export class AgentWalletMcpServer {
         beforeBroadcast: ({ hash, block }, takesOver) => {
           const record = reservation.attachBlock(hash, block, purpose, takesOver);
           const notes = this.calls.getStore();
-          if (notes && takesOver) notes.replaced = { record };
+          if (notes && (takesOver || record)) notes.replaced = { record };
         },
       });
     } catch (err) {
@@ -696,13 +704,16 @@ export class AgentWalletMcpServer {
     const amountRaw = xnoToRaw(amountXno);
     // An identical earlier call that did not end in success is being repeated: this call goes on
     // with that payment. It is a new payment if the earlier one was reported as sent, or if it
-    // was signed over 24 hours ago and was not made.
+    // was signed over 24 hours ago and the nodes do not have it.
     const paymentKey = `nano_send:${this.policy.assertRecipientAllowed(to)}:${amountRaw}`;
     const earlier = this.policy.dryRun
       ? undefined
       : this.policy.findUnreported(paymentKey);
     if (earlier) {
-      const sent = await this.signer.recallPayment(paymentKey);
+      const { txHash, block } = earlier;
+      const sent = this.policy.isRecent(earlier)
+        ? await this.signer.recallPayment(paymentKey)
+        : await this.signer.findOldPayment({ hash: txHash!, block: block! });
       if (sent) {
         this.policy.settlePayment(sent.hash, "accepted", sent.confirmed !== false);
         this.markReported(sent.hash, paymentKey);
@@ -716,7 +727,6 @@ export class AgentWalletMcpServer {
           note: "This is an earlier identical payment whose success had not been reported yet: it went through, and nothing new was sent. Call nano_send again to pay a second time.",
         });
       }
-      this.closeEarlier(paymentKey);
     }
     const reservation = await this.policy.reserveSpend(amountRaw, {
       to,

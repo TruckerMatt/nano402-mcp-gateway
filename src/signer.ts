@@ -84,6 +84,14 @@ export class DuplicateBlockError extends Error {
   }
 }
 
+export class InsufficientBalanceError extends Error {
+  /** `blockHash`: an earlier payment that is not confirmed yet and needs part of the balance. */
+  constructor(message: string, public readonly blockHash?: string) {
+    super(message);
+    this.name = "InsufficientBalanceError";
+  }
+}
+
 export interface SentBlock {
   hash: string;
   block: NanoSignedStateBlock;
@@ -1141,23 +1149,23 @@ export class NanoAgentSigner implements NanoPaymentSigner {
         const place = await this.findOffered(entry);
         if (place === "included") return this.withConfirmation(sent);
         if (place === "silent") throw this.silent(hash);
-        if (place === "taken" || place === "orphaned") return this.forget(paymentKey);
+        if (place === "taken" || place === "orphaned") return null;
         if (this.isTooLate(entry)) {
           throw new BroadcastRejectedError(
             `Payment ${hash} is not in the ledger, and its invoice has expired, so its block is not offered any more. It could still be published, so the amount keeps counting towards the spend caps.`,
             hash
           );
         }
-        if (entry.isSend && this.observer?.onOffer?.(hash) === false) return this.forget(paymentKey);
+        if (entry.isSend && this.observer?.onOffer?.(hash) === false) return null;
         // The nodes can take it only after the blocks that it is built on.
         const before = find(entry.block.previous.toUpperCase());
         if ((await this.isMissing(before)) && !(await this.republish(before()!, false))) {
-          return this.forget(paymentKey);
+          return null;
         }
         const { outcome, reason } = await this.offerAgain(hash);
         if (outcome !== "accepted") {
           const now = await this.findOffered(entry);
-          if (now === "taken" || now === "orphaned") return this.forget(paymentKey);
+          if (now === "taken" || now === "orphaned") return null;
           if (now !== "included") {
             throw outcome === "unknown" ? this.ambiguous(hash, reason) : this.refused(hash, reason);
           }
@@ -1172,11 +1180,6 @@ export class NanoAgentSigner implements NanoPaymentSigner {
     });
   }
 
-  private forget(paymentKey: string): null {
-    this.payments.delete(paymentKey);
-    return null;
-  }
-
   /** Like recallPayment(), but never gives a block to a node. Null when nothing was found. */
   public lookupPayment(paymentKey: string): Promise<SentBlock | null> {
     return this.withTxMutex(async () => {
@@ -1186,6 +1189,26 @@ export class NanoAgentSigner implements NanoPaymentSigner {
       const entry = this.offered.get(sent.hash);
       if (entry && (await this.findOffered(entry)) !== "included") return null;
       return this.withConfirmation(sent);
+    });
+  }
+
+  /**
+   * For a repeated request whose block is too old to be offered: returns the payment if it was
+   * made, or null if the nodes do not have it, so that a new one may be signed. Paying twice is
+   * worse than waiting, so a "no" needs as many nodes as a confirmation. Offers nothing.
+   */
+  public findOldPayment(sent: SentBlock): Promise<SentBlock | null> {
+    return this.withTxMutex(async () => {
+      const { hash } = sent;
+      const { yes, no } = await this.poll((url) => this.nodeHas(url, hash));
+      if (yes >= this.neededNodes || (yes > 0 && no === 0)) return { ...sent, confirmed: yes >= 2 };
+      if (yes === 0 && no >= this.neededNodes) return null;
+      throw new UnresolvedPaymentError(
+        yes > 0
+          ? `The nodes contradict each other about whether the earlier identical payment ${hash} was made. Nothing was sent. Repeat the call when they agree.`
+          : `Too few nodes say whether the earlier identical payment ${hash} was made. Nothing was sent. Repeat the call when the RPC nodes answer again.`,
+        hash
+      );
     });
   }
 
@@ -1359,7 +1382,7 @@ export class NanoAgentSigner implements NanoPaymentSigner {
         throw new Error("Agent wallet account is unopened (fund it and run nano_receive_pending)");
       }
       if (BigInt(state.balanceRaw) < amountRaw) {
-        throw new Error("Insufficient balance in agent wallet");
+        throw new InsufficientBalanceError("Insufficient balance in agent wallet");
       }
       const work = await this.getWork(state.frontier);
       const signed = this.withHash(
@@ -1402,7 +1425,12 @@ export class NanoAgentSigner implements NanoPaymentSigner {
             hash
           );
         }
-        if (!enough) throw new Error("Insufficient balance in agent wallet, after an earlier payment that is not confirmed yet");
+        if (!enough) {
+          throw new InsufficientBalanceError(
+            "Insufficient balance in agent wallet, after an earlier payment that is not confirmed yet",
+            hash
+          );
+        }
       }
       return { ...signed, takesOver: earlier !== undefined };
     });
